@@ -1,0 +1,164 @@
+/* Match existing theme tokens. At this app's 12px root, 1rem is 12px.
+   :where() leaves consumer classes free to customize these defaults. */
+:where([data-separator-root]) {
+  box-sizing: border-box;
+  flex: none;
+  width: 100%;
+  height: 1px;
+  margin: 0.833rem 0;
+  border: 0;
+  background: var(--border);
+}
+
+:where([data-separator-root][data-orientation="vertical"]) {
+  align-self: stretch;
+  width: 1px;
+  height: auto;
+  min-height: 1.667rem;
+  margin: 0 0.5rem;
+}
+
+:where([data-tabs-root]) {
+  min-width: 0;
+  color: var(--text);
+  font: inherit;
+  font-size: 1rem;
+}
+
+:where([data-tabs-list]) {
+  box-sizing: border-box;
+  display: flex;
+  align-items: stretch;
+  gap: 0.167rem;
+  max-width: 100%;
+  overflow-x: auto;
+  padding: 0.333rem;
+  border: 1px solid var(--border);
+  border-radius: 0.5rem;
+  background: var(--panel);
+}
+
+:where([data-tabs-trigger]) {
+  box-sizing: border-box;
+  flex: none;
+  min-height: 2.667rem;
+  padding: 0.5rem 1rem;
+  border: 1px solid transparent;
+  border-radius: 0.333rem;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 1rem;
+  line-height: 1.4;
+  text-align: center;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+:where([data-tabs-trigger]):hover:not(:disabled):not([data-disabled]) { background: var(--hover); color: var(--text); }
+:where([data-tabs-trigger][data-state="active"]) { border-color: var(--accent); background: var(--surface); color: var(--accent-text); }
+
+:where([data-tabs-content]) {
+  box-sizing: border-box;
+  min-width: 0;
+  margin-top: 0.833rem;
+  padding: 1rem;
+  border: 1px solid var(--border);
+  border-radius: 0.5rem;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 1rem;
+  line-height: 1.5;
+}
+
+/* Preserve the primitive's hidden panel behavior in the default styles. */
+:where([data-tabs-content])[hidden] { display: none; }
+:where([data-tabs-root][data-orientation="vertical"]) { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 0.833rem; align-items: start; }
+:where([data-tabs-list][data-orientation="vertical"]) { flex-direction: column; overflow-x: visible; }
+:where([data-tabs-trigger][data-orientation="vertical"]) { text-align: start; }
+:where([data-tabs-content][data-orientation="vertical"]) { margin-top: 0; }
+
+:where([data-toolbar-root]) {
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  gap: 0.333rem;
+  min-width: 0;
+  max-width: 100%;
+  overflow: auto;
+  padding: 0.333rem;
+  border: 1px solid var(--border);
+  border-radius: 0.5rem;
+  background: var(--panel);
+  color: var(--text);
+  font: inherit;
+  font-size: 1rem;
+}
+
+:where([data-toolbar-group]) { display: flex; flex: none; align-items: center; gap: 0.167rem; }
+:where([data-toolbar-root][data-orientation="vertical"], [data-toolbar-group][data-orientation="vertical"]) { flex-direction: column; align-items: stretch; }
+
+:where([data-toolbar-button], [data-toolbar-link], [data-toolbar-group-item], [data-popover-trigger], [data-popover-close]) {
+  box-sizing: border-box;
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  min-height: 2.667rem;
+  padding: 0.5rem 0.833rem;
+  border: 1px solid transparent;
+  border-radius: 0.333rem;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 1rem;
+  line-height: 1.4;
+  text-decoration: none;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+:where([data-popover-trigger], [data-popover-close]) { border-color: var(--border); background: var(--surface); }
+:where([data-toolbar-button], [data-toolbar-link], [data-toolbar-group-item], [data-popover-trigger], [data-popover-close]):hover:not(:disabled):not([data-disabled]) { background: var(--hover); }
+:where([data-toolbar-group-item][data-state="on"], [data-popover-trigger][data-state="open"]) { border-color: var(--accent); background: var(--accent-soft); color: var(--accent-text); }
+
+:where([data-tabs-trigger], [data-tabs-content], [data-toolbar-button], [data-toolbar-link], [data-toolbar-group-item], [data-popover-trigger], [data-popover-close]):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+:where([data-tabs-trigger], [data-toolbar-button], [data-toolbar-group-item], [data-popover-trigger], [data-popover-close]):where(:disabled, [data-disabled]) {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+:where([data-popover-content]) {
+  box-sizing: border-box;
+  z-index: var(--ui-popover-z, 1050);
+  width: 25rem;
+  max-width: calc(100vw - 1.333rem);
+  max-height: calc(100vh - 1.333rem);
+  max-height: min(40rem, var(--bits-popover-content-available-height, calc(100dvh - 1.333rem)));
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 1rem;
+  border: 1px solid var(--border);
+  border-radius: 0.5rem;
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: 0 0.5rem 1.5rem #0003;
+  font: inherit;
+  font-size: 1rem;
+  line-height: 1.5;
+}
+
+:where([data-popover-content]):focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+:where([data-popover-arrow]) { fill: var(--surface); }
+:where([data-popover-overlay]) { position: fixed; inset: 0; z-index: calc(var(--ui-popover-z, 1050) - 1); background: #0004; }
+@media (prefers-reduced-motion: no-preference) {
+  :where([data-tabs-trigger], [data-toolbar-button], [data-toolbar-link], [data-toolbar-group-item], [data-popover-trigger], [data-popover-close]) {
+    transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease;
+  }
+}

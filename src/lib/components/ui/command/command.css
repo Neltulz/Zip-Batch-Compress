@@ -1,0 +1,139 @@
+/* Defaults match the existing UI primitives. Consumer classes can override them.
+   1rem is 12px with this application's root font size. */
+:where([data-command-root]) {
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  width: 100%;
+  border: 1px solid var(--border);
+  border-radius: 0.5rem;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 1rem;
+  line-height: 1.5;
+}
+
+:where([data-command-input]) {
+  box-sizing: border-box;
+  display: block;
+  flex: 0 0 auto;
+  min-width: 0;
+  width: 100%;
+  min-height: 3rem;
+  padding: 0.75rem 1rem;
+  border: 0;
+  border-block-end: 1px solid var(--border);
+  border-radius: 0.5rem 0.5rem 0 0;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 1rem;
+  line-height: 1.5;
+}
+
+:where([data-command-input])::placeholder { color: var(--muted); opacity: 1; }
+:where([data-command-input]):disabled { cursor: default; opacity: 0.6; }
+
+:where([data-command-input]):focus-visible,
+:where([data-command-item]):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -3px;
+}
+
+:where([data-command-list]) {
+  box-sizing: border-box;
+  min-height: 0;
+  min-width: 0;
+  max-height: var(--ui-command-list-max-height, 25rem);
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-color: var(--drop-border) var(--surface);
+  padding: 0.333rem;
+}
+
+:where([data-command-viewport]) { min-width: 0; }
+:where([data-command-group]) { padding-block: 0.333rem; }
+
+:where([data-command-group-heading]) {
+  padding: 0.333rem 0.667rem;
+  color: var(--muted);
+  font-size: 1rem;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+:where([data-command-item]) {
+  box-sizing: border-box;
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 0.667rem;
+  min-width: 0;
+  min-height: 2.667rem;
+  padding: 0.583rem 0.667rem;
+  border-radius: 0.333rem;
+  color: var(--text);
+  font: inherit;
+  font-size: 1rem;
+  line-height: 1.5;
+  text-decoration: none;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+/* Selected means active keyboard/pointer suggestion, not a checked setting. */
+:where([data-command-item][data-selected]):not([aria-disabled="true"]) {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  outline: 1px solid var(--accent);
+  outline-offset: -1px;
+}
+
+:where([data-command-item][aria-disabled="true"]) {
+  color: var(--muted);
+  opacity: 0.6;
+  cursor: default;
+}
+
+:where([data-command-item] > svg) { flex: 0 0 auto; width: 1.333rem; height: 1.333rem; }
+
+:where(.ui-command-shortcut) {
+  flex: 0 0 auto;
+  margin-inline-start: auto;
+  color: var(--muted);
+  font: inherit;
+  font-size: 1rem;
+  letter-spacing: 0.04em;
+}
+
+:where([data-command-empty], [data-command-loading]) {
+  padding: 1rem;
+  color: var(--muted);
+  font-size: 1rem;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+
+:where([data-command-separator]) {
+  height: 1px;
+  margin: 0.333rem;
+  background: var(--border);
+}
+
+/* Preserve filtering visibility even if a consumer changes display. */
+:where([data-command-group], [data-command-item], [data-command-empty], [data-command-loading], [data-command-separator])[hidden] {
+  display: none;
+}
+
+@media (forced-colors: active) {
+  :where([data-command-item][data-selected]):not([aria-disabled="true"]) {
+    outline: 2px solid Highlight;
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  :where([data-command-input], [data-command-item], [data-command-link-item]) {
+    transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease;
+  }
+}
