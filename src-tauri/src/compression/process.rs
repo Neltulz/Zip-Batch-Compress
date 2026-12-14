@@ -9,7 +9,7 @@ pub fn hash(reader: &mut impl Read, length: u64, cancel: &AtomicBool, progress: 
     let mut digest = Sha256::new(); let mut buffer = vec![0u8; 1024 * 1024]; let mut read = 0u64;
     loop {
         cancelled(cancel)?;
-        let n = reader.read(&mut buffer).map_err(|e| format!("Cannot read content for SHA-256: {e}"))?;
+        let n = reader.read(&mut buffer).map_err(|e| format!("Cannot read content for SHA-256: {}", super::native::io_error(&e)))?;
         if n == 0 { break; }
         read = read.checked_add(n as u64).ok_or("Content is too large.")?;
         if read > length { return Err("Unexpected extracted/source byte count; original retained.".into()); }

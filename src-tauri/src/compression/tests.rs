@@ -18,6 +18,10 @@ impl Drop for Fixture {
         let parent = self.0.parent().unwrap();
         assert_eq!(parent, std::env::temp_dir());
         assert!(self.0.file_name().unwrap().to_string_lossy().starts_with("zipbc-native-test-"));
+        if std::thread::panicking() {
+            eprintln!("Preserving disposable native fixture after failed assertion: {}", self.0.display());
+            return;
+        }
         // This unique, explicitly disposable fixture is the only recursive deletion in tests.
         let _ = fs::remove_dir_all(native::native_path(&self.0));
     }
@@ -34,16 +38,15 @@ fn compress(item: QueueItem) -> Verified {
 }
 
 #[test]
-fn recycle_directory_closes_the_entire_batch_gate() {
+fn recycle_directory_passes_archive_gate_without_mutating_sources() {
     let f = Fixture::new();
     let source = f.file("first.txt", b"must remain at original path");
     let folder = f.path("folder");
     fs::create_dir(&folder).unwrap();
     f.file("folder/child.txt", b"unarchived children cannot be frozen through Shell");
     let verified = vec![compress(item("file", &source, "Recycle Bin", "7z")), compress(item("folder", &folder, "Recycle Bin", "7z"))];
-    let issue = cleanup::prepare_all(&exe(), &verified, &AtomicBool::new(false), &|_| quiet()).err().unwrap();
-    assert!(issue.contains("folders is unavailable"), "{issue}");
-    assert!(issue.contains("replaced by an unarchived folder"), "{issue}");
+    let prepared = cleanup::prepare_all(&exe(), &verified, &AtomicBool::new(false), &|_| quiet()).unwrap();
+    assert_eq!(prepared.len(), 2);
     assert_eq!(fs::read(&source).unwrap(), b"must remain at original path");
     assert!(folder.join("child.txt").exists());
 }
@@ -55,13 +58,17 @@ fn recycle_final_stream_check_retains_original_without_shell_handoff() {
     let f = Fixture::new();
     let source = f.file("stream-race.txt", b"verified main stream");
     let verified = compress(item("stream", &source, "Recycle Bin", "7z"));
+    let stamp = verified.plan.entries[0].stamp.clone();
     let mut prepared = cleanup::prepare_all(&exe(), &[verified], &AtomicBool::new(false), &|_| quiet()).unwrap();
     let alternate = PathBuf::from(format!("{}:unexpected", source.display()));
     let mut writer = fs::OpenOptions::new().write(true).create(true).share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0).open(native::native_path(&alternate)).unwrap();
     writer.write_all(b"must stay with original").unwrap(); drop(writer);
+    native::set_times(&native::open(&source, false, true).unwrap(), &stamp).unwrap();
     let issue = cleanup::perform(&mut prepared[0], None, &quiet()).unwrap_err();
-    assert!(issue.contains("Unarchived alternate data stream"), "{issue}");
-    assert!(prepared[0].retry_safe);
+    assert!(issue.contains("1 retained"), "{issue}");
+    assert_eq!(prepared[0].outcomes.len(), 1);
+    assert!(prepared[0].outcomes[0].message.contains("Unarchived alternate data stream"));
+    assert!(!prepared[0].retry_safe);
     assert_eq!(fs::read(&source).unwrap(), b"verified main stream");
     assert_eq!(fs::read(native::native_path(&alternate)).unwrap(), b"must stay with original");
 }
@@ -73,8 +80,16 @@ fn recycle_owned_single_file_restores() {
     let source = f.file("single.txt", b"owned isolated recycle fixture");
     let verified = compress(item("single", &source, "Recycle Bin", "7z"));
     let entry = &verified.plan.entries[0];
-    let receipt = recycle::file(entry, native::open(&source, true, false).unwrap()).unwrap();
+    let index = f.path("recovery-index");
+    let capture = recovery::capture_at(entry, native::open(&source, true, false).unwrap(), &verified, &index).unwrap_or_else(|issue| panic!("{}", issue.message));
+    let id = capture.id.clone();
+    let staging = capture.entry.path.clone();
+    let receipt = recycle::captured(capture).unwrap();
+    assert!(!source.exists());
     recycle::restore_owned_fixture(receipt, &f.0).unwrap();
+    assert!(staging.exists());
+    assert!(!source.exists());
+    recovery::restore_at(&index, &id).unwrap();
     assert_eq!(fs::read(source).unwrap(), b"owned isolated recycle fixture");
 }
 
@@ -82,6 +97,8 @@ fn recycle_owned_single_file_restores() {
 #[ignore = "Explicit opt-in: recycles only uniquely created test fixtures, then restores their own Bin entries through Shell"]
 fn recycle_owned_files_and_companions_restore_to_original_locations() {
     let f = Fixture::new();
+    let index = f.path("recovery-index");
+    let _index = recovery::test_index(&index);
     let primary = f.file("literal [x] @é 文件.upk", b"verified primary recycle fixture\0");
     let companion = f.file("literal [x] @é 文件.ini", b"verified companion recycle fixture\n");
     let mut request = item("recycle", &primary, "Recycle Bin", "7z");
@@ -95,7 +112,11 @@ fn recycle_owned_files_and_companions_restore_to_original_locations() {
     let receipts = std::mem::take(&mut prepared[0].recycled_receipts);
     drop(prepared);
     let absent = !primary.exists() && !companion.exists();
-    let restore = receipts.into_iter().map(|receipt| recycle::restore_owned_fixture(receipt, &f.0)).collect::<Vec<_>>();
+    let restore = receipts.into_iter().map(|receipt| {
+        let id = receipt.recovery_id.clone().ok_or("Captured receipt omitted recovery identity.")?;
+        recycle::restore_owned_fixture(receipt, &f.0)?;
+        recovery::restore_at(&index, &id).map(|_| ())
+    }).collect::<Vec<Result<(), String>>>();
     for restored in restore { assert!(restored.is_ok(), "{}", restored.unwrap_err()); }
     assert!(result.is_ok(), "{}", result.err().unwrap_or_default());
     assert!(absent, "Shell did not remove both fixture originals");
@@ -116,7 +137,7 @@ fn cleanup_authority_claim_is_serialized_with_queue_replacement() {
     let verified = compress(item("original", &source, "Keep originals", "7z"));
     for _ in 0..64 {
         let make_run = |id: &str, state: &str| Arc::new(Run {
-            snapshot: Mutex::new(RunSnapshot { run_id: id.into(), run_sequence: 1, revision: 0, state: state.into(), items: vec![ItemSnapshot { id: "original".into(), path: source.to_string_lossy().into_owned(), state: "kept".into(), progress: Some(100), message: "kept".into(), archive_path: None, original_bytes: None, archive_bytes: None, archive_reused: None }], logs: Vec::new(), started_at: now(), finished_at: Some(now()), parallel: 1, cleanup_available: true, cleanup_count: 1 }),
+            snapshot: Mutex::new(RunSnapshot { run_id: id.into(), run_sequence: 1, revision: 0, state: state.into(), items: vec![ItemSnapshot { id: "original".into(), path: source.to_string_lossy().into_owned(), state: "kept".into(), progress: Some(100), message: "kept".into(), archive_path: None, original_bytes: None, archive_bytes: None, archive_reused: None, cleanup_outcomes: Vec::new() }], logs: Vec::new(), started_at: now(), finished_at: Some(now()), parallel: 1, cleanup_available: true, cleanup_count: 1 }),
             cancel: AtomicBool::new(false), reviewing: AtomicBool::new(false), retained: Mutex::new(vec![verified.clone()]), exe: exe(),
         });
         let old = make_run("old", "completed"); let next = make_run("new", "running");
@@ -159,7 +180,7 @@ fn interrupted_cleanup_reports_failure_without_replaying_completed_moves() {
     let mut snapshot = RunSnapshot {
         run_id: "interrupted".into(), run_sequence: 1, revision: 10, state: "cleaning".into(),
         items: [(&first, "first", "completed"), (&second, "second", "cleaning"), (&third, "third", "verified")].into_iter()
-            .map(|(path, id, state)| ItemSnapshot { id: id.into(), path: path.to_string_lossy().into_owned(), state: state.into(), progress: Some(100), message: state.into(), archive_path: None, original_bytes: None, archive_bytes: None, archive_reused: None }).collect(),
+            .map(|(path, id, state)| ItemSnapshot { id: id.into(), path: path.to_string_lossy().into_owned(), state: state.into(), progress: Some(100), message: state.into(), archive_path: None, original_bytes: None, archive_bytes: None, archive_reused: None, cleanup_outcomes: Vec::new() }).collect(),
         logs: Vec::new(), started_at: now(), finished_at: None, parallel: 1, cleanup_available: true, cleanup_count: 3,
     };
     interrupted_cleanup_snapshot(&mut snapshot, "Native worker stopped unexpectedly.");
@@ -301,14 +322,15 @@ fn folder_zip_roundtrip_and_move_preserve_tree() {
 }
 
 #[test]
-fn corrupt_archive_or_changed_source_closes_entire_cleanup_gate() {
+fn corrupt_archive_closes_gate_and_changed_move_source_is_retained() {
     let f = Fixture::new(); let a = f.file("a.txt", b"AAA"); let b = f.file("b.txt", b"BBB");
     let va = compress(item("a", &a, "Move to subfolder", "7z")); let vb = compress(item("b", &b, "Move to subfolder", "7z"));
     fs::write(&vb.archive, b"corrupt").unwrap();
     assert!(cleanup::prepare_all(&exe(), &[va.clone(),vb], &AtomicBool::new(false), &|_| quiet()).is_err());
     assert_eq!(fs::read(&a).unwrap(), b"AAA"); assert_eq!(fs::read(&b).unwrap(), b"BBB"); assert!(!f.path("_Originals").exists());
     fs::write(&a, b"changed").unwrap();
-    assert!(cleanup::prepare_all(&exe(), &[va], &AtomicBool::new(false), &|_| quiet()).is_err());
+    let mut prepared = cleanup::prepare_all(&exe(), &[va], &AtomicBool::new(false), &|_| quiet()).unwrap();
+    assert!(cleanup::perform(&mut prepared[0], None, &quiet()).is_err());
     assert_eq!(fs::read(&a).unwrap(), b"changed");
 }
 
@@ -318,7 +340,8 @@ fn matching_timestamps_do_not_hide_replaced_source_identity() {
     let verified = compress(item("identity", &source, "Move to subfolder", "7z"));
     let old_stamp = native::path_stamp(&source).unwrap(); fs::rename(&source, f.path("original-retained.txt")).unwrap();
     fs::write(&source, b"same").unwrap(); let replacement = native::open(&source, false, true).unwrap(); native::set_times(&replacement, &old_stamp).unwrap(); drop(replacement);
-    assert!(cleanup::prepare_all(&exe(), &[verified], &AtomicBool::new(false), &|_| quiet()).is_err());
+    let mut prepared = cleanup::prepare_all(&exe(), &[verified], &AtomicBool::new(false), &|_| quiet()).unwrap();
+    assert!(cleanup::perform(&mut prepared[0], None, &quiet()).is_err());
     assert!(source.exists() && f.path("original-retained.txt").exists());
 }
 

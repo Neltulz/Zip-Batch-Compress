@@ -48,6 +48,16 @@ impl Default for Options {
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct CleanupOutcome {
+    pub path: String,
+    pub state: String,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recovery_id: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ItemSnapshot {
     pub id: String,
     pub path: String,
@@ -62,6 +72,7 @@ pub struct ItemSnapshot {
     pub archive_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub archive_reused: Option<bool>,
+    pub cleanup_outcomes: Vec<CleanupOutcome>,
 }
 
 #[derive(Clone, Serialize)]

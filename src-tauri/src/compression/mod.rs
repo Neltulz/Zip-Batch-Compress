@@ -6,6 +6,7 @@ mod native;
 mod plan;
 mod process;
 mod recycle;
+mod recovery;
 mod review;
 mod verify;
 mod working_directory;
@@ -49,7 +50,9 @@ fn status(run: &Arc<Run>, app: &AppHandle, id: &str) -> Status {
         let changed = {
             let mut snapshot = locked(&run.snapshot);
             let Some(item) = snapshot.items.iter_mut().find(|item| item.id == id) else { return; };
-            if item.state == state && item.progress == progress && item.message == message { false }
+            // A folder can contain many tiny files. Cleaning progress advances
+            // by percentage; per-file outcomes are appended separately below.
+            if item.state == state && item.progress == progress && (item.message == message || state == "cleaning") { false }
             else { item.state = state.into(); item.progress = progress; item.message = message.into(); snapshot.revision += 1; true }
         };
         if changed { emit(&run, &app); }
@@ -105,10 +108,39 @@ fn cleanup_batch(run: &Arc<Run>, app: &AppHandle, originals: Vec<Verified>, forc
     }
     emit(run, app);
     let mut retained = Vec::new();
-    for item in &mut prepared {
+    for index in 0..prepared.len() {
+        let item = &mut prepared[index];
         let id = item.verified.plan.item.id.clone(); let update = status(run, app, &id);
         let keep = forced.is_none() && item.verified.plan.item.settings.original_action == "Keep originals";
-        match cleanup::perform(item, forced, &update) {
+        let reported = std::cell::Cell::new(0usize);
+        let last_emit = std::cell::Cell::new(std::time::Instant::now());
+        let report = |outcomes: &[model::CleanupOutcome]| {
+            let first = reported.get();
+            if outcomes.len() == first { return; }
+            { let mut snapshot = locked(&run.snapshot); if let Some(item) = snapshot.items.iter_mut().find(|item| item.id == id) { item.cleanup_outcomes.extend_from_slice(&outcomes[first..]); } snapshot.revision += 1; }
+            reported.set(outcomes.len());
+            // Final status and panic handling always emit the complete snapshot.
+            // Bound intermediate growing snapshots while retaining every outcome.
+            if last_emit.get().elapsed() >= std::time::Duration::from_millis(500) { last_emit.set(std::time::Instant::now()); emit(run, app); }
+        };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cleanup::perform_reporting(item, forced, &update, &report)));
+        let result = match result {
+            Ok(result) => result,
+            Err(_) => {
+                cleanup::interrupted(item, true);
+                report(&item.outcomes);
+                for later in prepared.iter_mut().skip(index + 1) {
+                    cleanup::interrupted(later, false);
+                    let mut snapshot = locked(&run.snapshot);
+                    if let Some(item) = snapshot.items.iter_mut().find(|item| item.id == later.verified.plan.item.id) { item.cleanup_outcomes = later.outcomes.clone(); }
+                    snapshot.revision += 1;
+                }
+                fail(run, app, "Cleanup worker stopped. Completed per-file outcomes were preserved; pending captured members require recovery review.".into());
+                return;
+            }
+        };
+        report(&item.outcomes);
+        match result {
             Ok(message) => {
                 update(if keep { "kept" } else { "completed" }, Some(100), &message);
                 log(run, app, format!("{}: {message}", item.verified.plan.item.path));
@@ -177,7 +209,7 @@ pub async fn start_queue(app: AppHandle, state: State<'_, CompressionState>, ite
     if !cleanup_confirmed && items.iter().any(|i| i.settings.original_action != "Keep originals") { return Err("Confirm the original-file actions and cloud deletion warning before starting.".into()); }
     let mut current = locked(&state.run);
     if current.as_ref().is_some_and(|r| active(&locked(&r.snapshot).state) || r.reviewing.load(Ordering::Acquire)) { return Err("A queue or source review is already running.".into()); }
-    let snapshot = RunSnapshot { run_id: execute::token(), run_sequence: RUN_SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1, revision: 0, state: "running".into(), items: items.iter().map(|i| ItemSnapshot { id: i.id.clone(), path: i.path.clone(), state: "pending".into(), progress: Some(0), message: "Waiting".into(), archive_path: None, original_bytes: None, archive_bytes: None, archive_reused: None }).collect(), logs: vec!["Queue started. Originals remain in place until every archive passes entry and extracted SHA-256 verification.".into()], started_at: now(), finished_at: None, parallel, cleanup_available: false, cleanup_count: 0 };
+    let snapshot = RunSnapshot { run_id: execute::token(), run_sequence: RUN_SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1, revision: 0, state: "running".into(), items: items.iter().map(|i| ItemSnapshot { id: i.id.clone(), path: i.path.clone(), state: "pending".into(), progress: Some(0), message: "Waiting".into(), archive_path: None, original_bytes: None, archive_bytes: None, archive_reused: None, cleanup_outcomes: Vec::new() }).collect(), logs: vec!["Queue started. Originals remain in place until every archive passes entry and extracted SHA-256 verification.".into()], started_at: now(), finished_at: None, parallel, cleanup_available: false, cleanup_count: 0 };
     let run = Arc::new(Run { snapshot: Mutex::new(snapshot.clone()), cancel: AtomicBool::new(false), reviewing: AtomicBool::new(false), retained: Mutex::new(Vec::new()), exe: bundled_exe(&app)? });
     *current = Some(run.clone());
     tauri::async_runtime::spawn_blocking(move || {
@@ -189,6 +221,36 @@ pub async fn start_queue(app: AppHandle, state: State<'_, CompressionState>, ite
 
 #[tauri::command]
 pub fn get_queue_run(state: State<'_, CompressionState>) -> Option<RunSnapshot> { locked(&state.run).as_ref().map(|r| locked(&r.snapshot).clone()) }
+
+#[tauri::command]
+pub async fn get_recovery_records() -> Result<Vec<recovery::RecoveryRecord>, String> {
+    tauri::async_runtime::spawn_blocking(recovery::get_recovery_records).await.map_err(|_| "Recovery inspection worker stopped. No cleanup was replayed.".to_owned())?
+}
+
+#[tauri::command]
+pub async fn open_recovery(id: String) -> Result<recovery::RecoveryRecord, String> {
+    tauri::async_runtime::spawn_blocking(move || recovery::open_recovery(&id)).await.map_err(|_| "Recovery inspection worker stopped. No originals were changed.".to_owned())?
+}
+
+#[tauri::command]
+pub async fn restore_recovery(state: State<'_, CompressionState>, id: String) -> Result<recovery::RecoveryRecord, String> {
+    // Serialize the restore claim with queue replacement and new cleanup work.
+    // The record's native operation lock additionally protects against a live
+    // handoff and other instances; restoration never confers delete authority.
+    let restore_run = {
+        let current = locked(&state.run);
+        if let Some(run) = current.as_ref() {
+            if active(&locked(&run.snapshot).state) || run.reviewing.swap(true, Ordering::AcqRel) { return Err("Wait for the active queue, source review, or restore before restoring a captured file.".into()); }
+            Some(run.clone())
+        } else { None }
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        struct RestoreGuard(Option<Arc<Run>>);
+        impl Drop for RestoreGuard { fn drop(&mut self) { if let Some(run) = &self.0 { run.reviewing.store(false, Ordering::Release); } } }
+        let _guard = RestoreGuard(restore_run);
+        recovery::restore_recovery(&id)
+    }).await.map_err(|_| "Recovery restore worker stopped. Inspect the recorded paths before taking further action.".to_owned())?
+}
 
 #[tauri::command]
 pub fn stop_queue(app: AppHandle, state: State<'_, CompressionState>) -> Result<RunSnapshot, String> {
@@ -273,3 +335,4 @@ pub fn invalidate_queue_run(app: AppHandle, state: State<'_, CompressionState>) 
 }
 
 #[cfg(test)] mod tests;
+#[cfg(test)] mod qa_tests;

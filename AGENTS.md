@@ -13,7 +13,7 @@ These instructions apply to this repository and its subdirectories.
 ### Project Scope And Compatibility
 
 - Zip Batch Compress is a small Tauri 2 desktop project with a Svelte 5 / TypeScript frontend, Vite, and a Rust backend. Do not introduce Electron, a Node.js runtime backend, or PowerShell application infrastructure.
-- The current application persists dropped paths and a queue, creates verified 7z and zip archives, and can keep originals or move them to a subfolder. Recycle Bin and permanent deletion are unavailable and must fail closed. Do not add new filesystem operations unless requested.
+- The current application persists dropped paths and a queue, creates verified 7z and zip archives, and can keep originals, move them to a subfolder, or recycle verified files individually, including folder contents and companion files. Recycling uses same-volume capture with a durable recovery journal and no-overwrite restoration; folder shells and unverified files remain. Permanent deletion is unavailable and must fail closed. Do not add new filesystem operations unless requested.
 - Read the affected source, configuration, and relevant project documentation before editing. `README.md` and `TAURI-PROTOTYPE.md` describe the current application and manual launch procedure.
 - Keep work scoped. Do not begin an unsolicited application audit or rewrite, or import another project's guide system, backup formats, release milestones, or unrelated planning requirements.
 - Preserve the project's declared TypeScript strictness, Svelte 5 conventions, Tauri 2 APIs, and Rust toolchain compatibility. Do not assume Electron or a particular Chromium version is available in the Tauri webview.
@@ -102,6 +102,7 @@ These rules apply when working on archive creation or source cleanup; they do no
 - Preserve file identity and change checks across hashing, compression, archive publication/reuse, and original cleanup. On uncertainty or verification failure, retain the original and report a controlled error.
 - Preserve safeguards for long paths, Unicode, UNC paths, reparse points, alternate data streams, and explicitly allowed cloud-file metadata. An exception for known Dropbox metadata must not permit discarding unknown streams.
 - Clean up only temporary files, processes, handles, and mappings owned by the operation, on both success and failure. Never remove another process's resources.
+- Preserve durable recovery journals and captured files across interruption. Never replay an uncertain Shell handoff automatically or overwrite an existing original during restoration. Recycle Bin restoration returns to staging; the app's validated restoration returns the file to its recorded original path.
 
 ### Application Versioning And Documentation
 

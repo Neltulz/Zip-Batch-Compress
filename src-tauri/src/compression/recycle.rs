@@ -1,18 +1,8 @@
-//! Recycle-only Windows Shell handoff. Shell owns the final pathname operation;
-//! the batch confirmation explicitly accepts the gap after our locks are released.
+//! Recycle-only Windows Shell handoff of a captured staging pathname. The
+//! original pathname is never passed to Shell in the production workflow.
 use std::{fs::File, io::{Seek, SeekFrom}, path::PathBuf, sync::{Arc, Mutex, atomic::AtomicBool}};
 use windows::{core::{Error, HRESULT, PCWSTR, Ref}, Win32::{Foundation::E_ABORT, System::{Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED}, SystemServices::{SFGAO_FOLDER, SFGAO_STREAM}}, UI::Shell::{FileOperation, IFileOperation, IFileOperationProgressSink, IFileOperationProgressSink_Impl, IShellItem, SHCreateItemFromParsingName, SIGDN_FILESYSPATH, FOFX_EARLYFAILURE, FOFX_RECYCLEONDELETE, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_NO_CONNECTED_ELEMENTS, FOF_SILENT, TSF_DELETE_RECYCLE_IF_POSSIBLE}}};
-use super::{native, plan::{self, Entry, Plan}, process};
-
-pub fn validate_roots(plan: &Plan) -> Result<(), String> {
-    for root in &plan.roots {
-        let entry = plan.entries.iter().find(|entry| entry.path == *root).ok_or("Recycle source identity is unavailable.")?;
-        if entry.stamp.directory {
-            return Err(format!("Recycle Bin cleanup for folders is unavailable: Windows Shell uses a pathname after the final lock is released, so a verified child could be replaced by an unarchived folder during handoff: {}. All originals retained; choose Keep originals or Move to subfolder.", root.display()));
-        }
-    }
-    Ok(())
-}
+use super::{native, plan::{self, Entry}, process, recovery::{self, Capture}};
 
 struct Apartment;
 impl Apartment {
@@ -32,10 +22,11 @@ fn item_name(item: &IShellItem, kind: windows::Win32::UI::Shell::SIGDN) -> Resul
 fn item_path(item: &IShellItem) -> Result<PathBuf, String> { Ok(PathBuf::from(item_name(item, SIGDN_FILESYSPATH)?)) }
 
 pub struct Receipt {
-    #[cfg(test)] pub original: PathBuf,
-    #[cfg(test)] pub shell_item: String,
-    #[cfg(test)] pub recycled_path: PathBuf,
-    #[cfg(test)] pub stamp: native::Stamp,
+    pub original: PathBuf,
+    pub shell_item: String,
+    pub recycled_path: PathBuf,
+    pub stamp: native::Stamp,
+    pub recovery_id: Option<String>,
 }
 
 struct State {
@@ -46,6 +37,7 @@ struct State {
     issue: Option<String>,
     transient_error: bool,
     receipt: Option<Receipt>,
+    capture: Option<Capture>,
 }
 impl State {
     fn recheck(&mut self) -> Result<(), String> {
@@ -83,8 +75,8 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
             if state.handed_off { return Err("A repeated Shell action was refused.".into()); }
             state.guard = Some(native::open_recycle_check(&state.entry.path)?);
             state.recheck()?;
-            // This is the accepted race: Shell requires our delete-denying lock
-            // to close, and does not accept a file-identity handle as its source.
+            // Shell requires this reader to close. The owned staging namespace
+            // is guarded, and durable intent was recorded before planning began.
             state.guard.take();
             state.handed_off = true;
             Ok(())
@@ -101,13 +93,15 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
             let path = item_path(recycled)?;
             let actual = native::stamp(&native::inspect(&path)?)?;
             if actual != state.entry.stamp { return Err("Recycled item identity or metadata differs from the verified original; review the original path and Recycle Bin manually.".into()); }
+            let shell_item = item_name(recycled, windows::Win32::UI::Shell::SIGDN_DESKTOPABSOLUTEPARSING)?;
+            let recovery_id = state.capture.as_ref().map(|capture| capture.id.clone());
+            if let Some(capture) = state.capture.as_mut() {
+                // Persist the exact callback receipt immediately. If this fails,
+                // report an uncertain outcome and never replay the Shell action.
+                capture.recycled(recovery::ShellReceipt { shell_item: shell_item.clone(), recycled_path: path.clone(), stamp: actual.clone() })?;
+            }
             state.recycled = true;
-            state.receipt = Some(Receipt {
-                #[cfg(test)] original: state.entry.path.clone(),
-                #[cfg(test)] shell_item: item_name(recycled, windows::Win32::UI::Shell::SIGDN_DESKTOPABSOLUTEPARSING)?,
-                #[cfg(test)] recycled_path: path,
-                #[cfg(test)] stamp: actual,
-            });
+            state.receipt = Some(Receipt { original: state.entry.path.clone(), shell_item, recycled_path: path, stamp: actual, recovery_id });
             Ok(())
         })();
         match checked { Ok(()) => Ok(()), Err(issue) => { state.issue = Some(issue); aborted() } }
@@ -149,9 +143,9 @@ fn attempt(source_path: &std::path::Path, sink: &IFileOperationProgressSink) -> 
     Ok(aborted?.as_bool())
 }
 
-fn shell_recycle(entry: Entry, guard: File) -> Result<Receipt, String> {
+fn shell_recycle(entry: Entry, guard: File, capture: Option<Capture>) -> Result<Receipt, String> {
     let _apartment = Apartment::new()?;
-    let state = Arc::new(Mutex::new(State { entry, guard: Some(guard), handed_off: false, recycled: false, issue: None, transient_error: false, receipt: None }));
+    let state = Arc::new(Mutex::new(State { entry, guard: Some(guard), handed_off: false, recycled: false, issue: None, transient_error: false, receipt: None, capture }));
     let source_path = state.lock().unwrap_or_else(|e| e.into_inner()).entry.path.clone();
     let sink: IFileOperationProgressSink = Sink { state: state.clone() }.into();
     for index in 0..3 {
@@ -163,6 +157,7 @@ fn shell_recycle(entry: Entry, guard: File) -> Result<Receipt, String> {
             // the restrictive cleanup handle through that planning phase can
             // itself cause a destination sharing violation. Reacquire a brief
             // compatible reader and repeat every check in PreDeleteItem.
+            if let Some(capture) = current.capture.as_mut() { capture.begin_handoff()?; }
             current.guard.take();
         }
         let result = attempt(&source_path, &sink);
@@ -186,6 +181,11 @@ fn shell_recycle(entry: Entry, guard: File) -> Result<Receipt, String> {
             Ok(true) => "Windows Shell cancelled or skipped this original.".into(),
             Ok(false) => "Windows Shell returned no confirmed Recycle Bin outcome.".into(),
         });
+        if let Some(capture) = current.capture.as_mut() {
+            let recovery = format!("{issue} Recovery {} remains at {}. Automatic Shell retry is disabled.", capture.id, capture.recovery_directory.display());
+            if let Err(journal_issue) = capture.failed(&recovery) { return Err(format!("{recovery} {journal_issue}")); }
+            return Err(recovery);
+        }
         return if current.handed_off { Err(format!("{issue} Shell handoff began; inspect this original path and the Recycle Bin manually. Automatic retry is disabled.")) }
         else { Err(format!("{issue} No recycle was authorized for this original.")) };
     }
@@ -206,7 +206,7 @@ mod tests {
         }
         fn state(&self) -> State {
             let guard = native::open(&self.source, true, false).unwrap();
-            State { entry: Entry { path: self.source.clone(), name: "recycle-gate.txt".into(), stamp: native::stamp(&guard).unwrap(), hash: Some(Sha256::digest(b"verified payload").into()) }, guard: Some(guard), handed_off: false, recycled: false, issue: None, transient_error: false, receipt: None }
+            State { entry: Entry { path: self.source.clone(), name: "recycle-gate.txt".into(), stamp: native::stamp(&guard).unwrap(), hash: Some(Sha256::digest(b"verified payload").into()) }, guard: Some(guard), handed_off: false, recycled: false, issue: None, transient_error: false, receipt: None, capture: None }
         }
     }
     impl Drop for Fixture {
@@ -303,14 +303,14 @@ mod tests {
     }
 }
 
-pub fn file(entry: &Entry, guard: File) -> Result<Receipt, String> {
-    if entry.stamp.directory { return Err("Folder recycling is unavailable; original retained.".into()); }
-    let entry = entry.clone();
-    // IFileOperation requires an STA. Tauri's blocking pool need not be STA;
-    // use a dedicated, joined worker and release every COM object before COM.
-    std::thread::Builder::new().name("zipbc-recycle".into()).spawn(move || shell_recycle(entry, guard))
-        .map_err(|e| format!("Cannot start Recycle Bin worker: {e}"))?.join()
-        .map_err(|_| "Recycle Bin worker stopped unexpectedly; inspect the original path and Recycle Bin manually. Automatic retry is disabled.".to_owned())?
+pub fn captured(mut capture: Capture) -> Result<Receipt, String> {
+    // IFileOperation requires a dedicated STA. Keep captured namespace guards
+    // and its durable journal alive until all COM objects have been released.
+    let entry = capture.entry.clone();
+    let guard = capture.guard.take().ok_or("Captured source lock is unavailable; no Shell operation was attempted.")?;
+    std::thread::Builder::new().name("zipbc-recycle".into()).spawn(move || shell_recycle(entry, guard, Some(capture)))
+        .map_err(|e| format!("Cannot start Recycle Bin worker; captured file remains in recovery: {e}"))?.join()
+        .map_err(|_| "Recycle Bin worker stopped unexpectedly. Durable recovery evidence was retained; automatic Shell retry is disabled.".to_owned())?
 }
 
 #[cfg(test)]
@@ -318,7 +318,7 @@ pub fn restore_owned_fixture(receipt: Receipt, fixture: &std::path::Path) -> Res
     use windows::Win32::UI::Shell::FOF_RENAMEONCOLLISION;
     use std::io::Write;
     if fixture.parent() != Some(std::env::temp_dir().as_path()) || !fixture.file_name().is_some_and(|name| name.to_string_lossy().starts_with("zipbc-native-test-"))
-        || receipt.original.parent() != Some(fixture) {
+        || !plan::nested(&receipt.original, fixture) {
         return Err("Restore is restricted to an exact receipt from this suite's own temporary fixture.".into());
     }
     if native::exists(&receipt.original)? { return Err("Owned fixture restore destination already exists.".into()); }

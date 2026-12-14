@@ -28,6 +28,8 @@
   import QueueStatusBar from "./QueueStatusBar.svelte";
   import DuplicateNotice from "./DuplicateNotice.svelte";
   import SourceReviewDialog from "./SourceReviewDialog.svelte";
+  import RecoveryDialog from "./RecoveryDialog.svelte";
+  import CleanupOutcomes from "./CleanupOutcomes.svelte";
   import type { DuplicateItem } from "./lib/duplicate-item";
   import { panelResize } from "./lib/panel-resize";
   import { Tabs, Toolbar } from "./lib/components/ui/navigation";
@@ -47,7 +49,7 @@
   import { archiveFormats, isArchiveFormat, methodsByFormat, resolvedMethod, dictionarySizes, wordSizes, ppmdMemorySizes, ppmdOrders, solidModes, threadCounts, defaultCompressionOptions, effectiveCompressionOptions, type ArchiveFormat } from "./lib/compression-options";
   import { cleanupOriginals, getQueueRun, observeQueueRun, reviewOriginals, startQueue, stopQueue } from "./lib/queue-native";
   import type { SourceReview } from "./lib/source-review";
-  import { elapsedRun, newerRun, queueMatchesRun, queueRunStatus, runCounts, runIsBusy, runOutcomeNotice, type RunSnapshot } from "./lib/queue-run";
+  import { cleanupCounts, elapsedRun, newerRun, queueMatchesRun, queueRunStatus, runCounts, runIsBusy, runOutcomeNotice, type RunSnapshot } from "./lib/queue-run";
 
   let compression = $state("Normal");
   let archiveFormat = $state<ArchiveFormat>("7z");
@@ -135,13 +137,15 @@
   let sourceReviewBusy = $state(false);
   let sourceReviewError = $state("");
   let sourceReview = $state<SourceReview | null>(null);
-  const recycleWarning = "Recycle Bin supports files and verified companion files. If any original selected for recycling is a folder, cleanup is rejected for the entire batch and all originals are retained; choose Keep originals or Move to subfolder for folders. A file changed or replaced after the final check may be recycled even if that version is not in the archive. Recycling files in Dropbox or another cloud folder can sync deletions to other devices. Recycling never falls back to permanent deletion.";
+  let recoveryOpen = $state(false);
+  const recycleWarning = "Recycle verified files individually, including files inside folders and verified companion files. Changed, new, locked, or uncertain files are retained or reported for recovery; folder shells remain. Files are first captured to durable staging on the same volume. Windows Recycle Bin Restore returns them to staging; use Open Recovery and Restore to original afterward. A concurrent change after the last check can still cross the Shell handoff gap. Recycling in Dropbox or another cloud folder can sync removals to other devices. Recycling never falls back to permanent deletion.";
   let runNow = $state(Date.now());
   const processing = $derived(runIsBusy(run));
   const cleanupAllowed = $derived(run?.cleanupAvailable === true && queueMatchesRun(run, queue));
   const sourceReviewAllowed = $derived((run?.cleanupCount ?? 0) > 0 && !processing && queueMatchesRun(run, queue));
-  const queueLocked = $derived(!runReady || processing || runCommandBusy || startConfirmOpen || sourceReviewOpen);
+  const queueLocked = $derived(!runReady || processing || runCommandBusy || startConfirmOpen || sourceReviewOpen || recoveryOpen);
   const counts = $derived(runCounts(run));
+  const cleanupFileCounts = $derived(cleanupCounts(run));
   const runResults = $derived(new Map(run?.items.map((item) => [item.id, item]) ?? []));
   const elapsed = $derived(elapsedRun(run, runNow));
   const status = $derived(queueRunStatus(run, queue.length));
@@ -1163,7 +1167,7 @@
     if (runIsBusy(run)) queueSelectionMode = false;
   }
   export function canReplaceWorkspace(): boolean {
-    return runReady && !processing && !runCommandBusy && !startConfirmOpen && !cleanupConfirmOpen && !sourceReviewOpen &&
+    return runReady && !processing && !runCommandBusy && !startConfirmOpen && !cleanupConfirmOpen && !sourceReviewOpen && !recoveryOpen &&
       !processingDrops && activeDrop === null && incomingDrops.length === 0 && !folderScanning && !folderChoiceOpen &&
       !clearQueueOpen && !queueRemovalOpen && !moveConfirmOpen && !inputRemovalOpen &&
       !internalGroupMoveOpen && !groupCreateConflictOpen && !duplicateDialogOpen;
@@ -1419,7 +1423,7 @@
                 </SettingRow>
               </SettingGroup>
               <SettingGroup title="Original files" onReset={resetOriginals} isDefault={originalsAreDefault}>
-                <SettingRow label="Originals after verification" info="Original actions begin only after archive verification and a final source check. Recycle Bin supports files and verified companion files; a folder selected for recycling rejects cleanup for the entire batch. Choose Keep originals or Move to subfolder for folders. The batch confirmation explains the risk of changes after the final check." onReset={() => { originalAction = "Move to subfolder"; }} isDefault={originalAction === "Move to subfolder"}>
+                <SettingRow label="Originals after verification" info="Original actions begin after archive verification and final source checks. Recycle Bin handles verified files individually, including folder contents and companion files; folder shells and changed or new files remain. Durable staging records support recovery. The batch confirmation explains Shell handoff and cloud-sync risks." onReset={() => { originalAction = "Move to subfolder"; }} isDefault={originalAction === "Move to subfolder"}>
                   {#snippet control({ labelId, descriptionId })}
                     <Select options={originalOptions} bind:value={originalAction} triggerProps={{ "aria-labelledby": labelId, "aria-describedby": descriptionId }} />
                   {/snippet}
@@ -1543,6 +1547,8 @@
                 <div class="list-heading"><h3>Overall progress</h3><span>{counts.progress}%</span></div>
                 <Progress.Root value={counts.progress} aria-label="Overall progress" />
                 <p>{run ? `${status.previousRun ? "Last run: " : ""}${status.state}. ${counts.completed} of ${status.runTotal} completed; ${counts.failed} failed.` : "Ready. Waiting for files."}{#if outcomeNotice} {outcomeNotice}{/if}</p>
+                {#if Object.values(cleanupFileCounts).some((count) => count > 0)}<p>Files: {cleanupFileCounts.recycled} recycled; {cleanupFileCounts.retained} retained; {cleanupFileCounts.cleanupFailed} cleanup failed; {cleanupFileCounts.recoveryNeeded} need recovery.</p>{/if}
+                <CleanupOutcomes {run} />
               </div>
               <div class="card activity">
                 <div class="list-heading"><h3>Activity log</h3><span>{run?.logs.length ?? 0} entries</span></div>
@@ -1550,6 +1556,7 @@
               </div>
               <Button disabled={queueLocked || !cleanupAllowed} onclick={() => { cleanupAction = ""; cleanupConfirmOpen = true; }}>Clean up originals...</Button>
               <Button disabled={queueLocked || !sourceReviewAllowed} onclick={() => void requestSourceReview()}>Review retained originals...</Button>
+              <RecoveryDialog disabled={processing || runCommandBusy || startConfirmOpen || cleanupConfirmOpen || sourceReviewOpen} refreshKey={processing ? "busy" : `${run?.runId ?? ""}:${run?.revision ?? 0}`} onopenchange={(open) => { recoveryOpen = open; }} />
         </div>
         <div class="panel-footer"><Button variant="primary" disabled={queueSelectionMode || queueLocked || !queue.length || !queueStorageReady || !inputStorageReady} onclick={requestStartQueue}><Play size="1.25em" aria-hidden="true" />Start queue</Button></div>
         {:else}

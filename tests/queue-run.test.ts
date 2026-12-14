@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { elapsedRun, newerRun, queueMatchesRun, queueRunStatus, runCounts, runIsBusy, runOutcomeNotice, type RunSnapshot } from "../src/lib/queue-run.ts";
+import { cleanupCounts, elapsedRun, newerRun, queueMatchesRun, queueRunStatus, runCounts, runIsBusy, runOutcomeNotice, type RunSnapshot } from "../src/lib/queue-run.ts";
 
 function snapshot(overrides: Partial<RunSnapshot> = {}): RunSnapshot {
   return { runId: "native-run", runSequence: 2, revision: 3, state: "running", items: [], logs: [], startedAt: "2026-12-13T15:00:00Z", parallel: 2, cleanupAvailable: false, cleanupCount: 0, ...overrides };
@@ -95,4 +95,46 @@ test("cleanup scope must contain every native batch item with the same identity 
   assert.equal(queueMatchesRun(run, [items[0], items[0]]), false);
   assert.equal(queueMatchesRun(null, items), false);
   assert.equal(queueMatchesRun(snapshot(), []), false);
+});
+
+test("partial file cleanup reports native outcomes without relabeling archive success", () => {
+  const run = snapshot({ state: "failed", items: [{
+    id: "folder", path: "C:\\fixture", state: "cleanup-failed", progress: 100, message: "Some originals retained", archiveReused: false,
+    cleanupOutcomes: [
+      { path: "C:\\fixture\\a", state: "recycled", message: "Recycled" },
+      { path: "C:\\fixture\\b", state: "retained", message: "Changed" },
+      { path: "C:\\fixture\\c", state: "failed", message: "Capture failed" },
+      { path: "C:\\fixture\\d", state: "recovery-needed", message: "Inspect staging", recoveryId: "record" },
+    ],
+  }] });
+  assert.deepEqual(cleanupCounts(run), { recycled: 1, retained: 1, cleanupFailed: 1, recoveryNeeded: 1 });
+  assert.equal(queueRunStatus(run, 1).state, "Partial cleanup");
+  assert.equal(queueRunStatus({ ...run, state: "cleaning" }, 1).state, "Cleaning");
+  assert.equal(runCounts(run).created, 1);
+  assert.equal(runCounts(run).completed, 0);
+  assert.deepEqual(cleanupCounts(null), { recycled: 0, retained: 0, cleanupFailed: 0, recoveryNeeded: 0 });
+});
+
+test("a completed batch with no successful cleanup does not claim Finished", () => {
+  for (const outcome of ["retained", "failed", "recovery-needed"] as const) {
+    const run = snapshot({ state: "completed", items: [{
+      id: "one", path: "C:\\fixture\\one", state: "cleanup-failed", progress: 100, message: "Cleanup needs review", archiveReused: false,
+      cleanupOutcomes: [{ path: "C:\\fixture\\one", state: outcome, message: "Review this file" }],
+    }] });
+    assert.equal(queueRunStatus(run, 1).state, "Cleanup incomplete");
+    assert.equal(queueRunStatus({ ...run, state: "cleaning" }, 1).state, "Cleaning");
+    assert.equal(queueRunStatus({ ...run, state: "failed" }, 1).state, "Failed");
+    assert.equal(runCounts(run).created, 1);
+    assert.match(runOutcomeNotice(run), /each original-file outcome/);
+  }
+});
+
+test("mixed move outcomes label partial cleanup even without recycle counters", () => {
+  const run = snapshot({ state: "completed", items: [
+    { id: "moved", path: "C:\\fixture\\a", state: "completed", progress: 100, message: "Moved original" },
+    { id: "retained", path: "C:\\fixture\\b", state: "cleanup-failed", progress: 100, message: "Move failed" },
+  ] });
+  assert.equal(queueRunStatus(run, 2).state, "Partial cleanup");
+  assert.equal(queueRunStatus({ ...run, state: "failed" }, 2).state, "Partial cleanup");
+  assert.equal(queueRunStatus({ ...run, items: run.items.slice(1) }, 1).state, "Cleanup incomplete");
 });

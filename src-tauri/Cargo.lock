@@ -650,6 +650,7 @@ name = "drag-drop-paths"
 version = "0.2.0"
 dependencies = [
  "serde",
+ "serde_json",
  "sha2",
  "tauri",
  "tauri-build",

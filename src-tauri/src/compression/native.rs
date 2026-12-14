@@ -2,7 +2,8 @@
 use std::{fs::{self, File, OpenOptions}, mem::size_of, os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle}, path::{Component, Path, PathBuf}};
 use windows::{core::PCWSTR, Win32::{Foundation::{FILETIME, HANDLE, ERROR_HANDLE_EOF}, Storage::FileSystem::*}};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Stamp {
     pub volume: u32,
     pub index: u64,
@@ -16,6 +17,19 @@ impl Stamp {
 }
 fn handle(file: &File) -> HANDLE { HANDLE(file.as_raw_handle()) }
 fn error(context: &str, path: &Path, error: impl std::fmt::Display) -> String { format!("{context} {}: {error}", path.display()) }
+/// Keep the Windows error intact; add guidance only for documented error codes.
+pub(super) fn io_error(error: &std::io::Error) -> String {
+    use windows::Win32::Foundation::{ERROR_CLOUD_FILE_NETWORK_UNAVAILABLE, ERROR_CLOUD_FILE_NOT_IN_SYNC, ERROR_CLOUD_FILE_PROVIDER_NOT_RUNNING, ERROR_CLOUD_FILE_REQUEST_TIMEOUT, ERROR_FILE_OFFLINE, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION};
+    let code = error.raw_os_error().map(|code| code as u32);
+    let advice = if code.is_some_and(|code| code == ERROR_SHARING_VIOLATION.0 || code == ERROR_LOCK_VIOLATION.0) {
+        " Wait for the sync provider or other application to release this file, then retry the batch."
+    } else if code == Some(ERROR_CLOUD_FILE_PROVIDER_NOT_RUNNING.0) {
+        " Start or reconnect the sync provider, make this file available offline, wait for its download to finish, then retry the batch."
+    } else if code.is_some_and(|code| [ERROR_CLOUD_FILE_NETWORK_UNAVAILABLE.0, ERROR_CLOUD_FILE_NOT_IN_SYNC.0, ERROR_CLOUD_FILE_REQUEST_TIMEOUT.0, ERROR_FILE_OFFLINE.0].contains(&code)) {
+        " Check the network and sync status. In Dropbox or the file's sync provider, make the file available offline and wait for its download to finish before retrying the batch."
+    } else { "" };
+    format!("{error}{advice}")
+}
 pub fn wide(path: &Path) -> Vec<u16> { path.as_os_str().encode_wide().chain(Some(0)).collect() }
 
 pub fn checked_path(text: &str) -> Result<PathBuf, String> {
@@ -80,7 +94,7 @@ fn open_locked(path: &Path, cleanup: bool, writable_times: bool) -> Result<File,
 
 fn open_locked_sharing(path: &Path, cleanup: bool, writable_times: bool, sharing: u32) -> Result<File, String> {
     let mut options = OpenOptions::new();
-    let directory = fs::symlink_metadata(native_path(path)).map_err(|e| error("Cannot inspect", path, e))?.is_dir();
+    let directory = fs::symlink_metadata(native_path(path)).map_err(|e| error("Cannot inspect", path, io_error(&e)))?.is_dir();
     let mut access = if directory { FILE_READ_ATTRIBUTES.0 } else { 0x80000000 };
     if cleanup { access |= DELETE.0; }
     if writable_times { access |= FILE_WRITE_ATTRIBUTES.0; }
@@ -90,7 +104,7 @@ fn open_locked_sharing(path: &Path, cleanup: bool, writable_times: bool, sharing
         match options.open(native_path(path)) {
             Ok(file) => break file,
             Err(e) if matches!(e.raw_os_error(), Some(32 | 33)) && attempts < 4 => { attempts += 1; std::thread::sleep(std::time::Duration::from_millis(400)); }
-            Err(e) => return Err(error("Cannot lock after at most 5 attempts", path, e)),
+            Err(e) => return Err(error("Cannot lock after at most 5 attempts", path, io_error(&e))),
         }
     };
     check_reparse(&file)?;
@@ -200,5 +214,20 @@ pub fn ensure_directory(path: &Path) -> Result<(), String> {
     match fs::create_dir(native_path(path)) { Ok(()) => {}, Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}, Err(e) => return Err(error("Cannot create folder", path, e)) }
     if !path_stamp(path)?.directory { return Err(format!("Destination is not a folder: {}", path.display())); }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn known_cloud_and_lock_guidance_keeps_raw_windows_error_and_leaves_unknown_errors_unchanged() {
+        for code in [32, 33, 362, 377, 388, 426, 4350] {
+            let error = std::io::Error::from_raw_os_error(code);
+            let message = super::io_error(&error);
+            assert!(message.starts_with(&error.to_string()));
+            assert!(message.contains("retry"), "{message}");
+        }
+        let unknown = std::io::Error::from_raw_os_error(5);
+        assert_eq!(super::io_error(&unknown), unknown.to_string());
+    }
 }
 

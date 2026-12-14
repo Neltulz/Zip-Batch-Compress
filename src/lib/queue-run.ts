@@ -1,6 +1,12 @@
 /** Runtime results come only from the native engine, never from saved queue data. */
 export type RunState = "running" | "cancelling" | "cleaning" | "completed" | "failed" | "cancelled";
 export type ItemRunState = "pending" | "hashing" | "compressing" | "verifying" | "publishing" | "verified" | "cleaning" | "completed" | "kept" | "failed" | "cancelled" | "skipped" | "cleanup-failed";
+export interface CleanupOutcome {
+  path: string;
+  state: "recycled" | "retained" | "failed" | "recovery-needed";
+  message: string;
+  recoveryId?: string;
+}
 export interface ItemRunResult {
   id: string;
   path: string;
@@ -12,6 +18,8 @@ export interface ItemRunResult {
   archiveBytes?: number;
   /** Set only after native verification/publication succeeds. */
   archiveReused?: boolean;
+  /** Native per-file results; directory shells are never counted as files. */
+  cleanupOutcomes?: CleanupOutcome[];
 }
 export interface RunSnapshot {
   runId: string;
@@ -38,7 +46,7 @@ export function queueMatchesRun(run: RunSnapshot | null, queue: readonly QueueRu
 export function runIsBusy(run: RunSnapshot | null): boolean {
   return run !== null && ["running", "cancelling", "cleaning"].includes(run.state);
 }
-export type QueueStatusState = "Ready" | "Compressing" | "Cancelling" | "Cleaning" | "Failed" | "Cancelled" | "Finished";
+export type QueueStatusState = "Ready" | "Compressing" | "Cancelling" | "Cleaning" | "Failed" | "Partial cleanup" | "Cleanup incomplete" | "Cancelled" | "Finished";
 
 /** Saved queue edits must not relabel the scope of the native run's results. */
 export function queueRunStatus(run: RunSnapshot | null, queuedCount: number) {
@@ -46,7 +54,12 @@ export function queueRunStatus(run: RunSnapshot | null, queuedCount: number) {
     running: "Compressing", cancelling: "Cancelling", cleaning: "Cleaning",
     failed: "Failed", cancelled: "Cancelled", completed: "Finished",
   };
-  const state: QueueStatusState = run ? labels[run.state] : "Ready";
+  const cleanup = cleanupCounts(run);
+  const cleanupIssues = cleanup.retained + cleanup.cleanupFailed + cleanup.recoveryNeeded > 0 || run?.items.some((item) => item.state === "cleanup-failed") === true;
+  const cleanupSucceeded = cleanup.recycled > 0 || run?.items.some((item) => item.state === "completed") === true;
+  const partial = !runIsBusy(run) && cleanupIssues && cleanupSucceeded;
+  const incomplete = run?.state === "completed" && cleanupIssues;
+  const state: QueueStatusState = partial ? "Partial cleanup" : incomplete ? "Cleanup incomplete" : run ? labels[run.state] : "Ready";
   return {
     state,
     previousRun: run !== null && !runIsBusy(run),
@@ -78,6 +91,15 @@ export function runCounts(run: RunSnapshot | null) {
     failed: items.filter((item) => item.state === "failed" || item.state === "cleanup-failed").length,
     active: items.filter((item) => !terminal.has(item.state) && item.state !== "pending").length,
     progress: items.length ? Math.floor(items.reduce((sum, item) => sum + (terminal.has(item.state) ? 100 : item.progress ?? 0), 0) / items.length) : 0,
+  };
+}
+export function cleanupCounts(run: RunSnapshot | null) {
+  const outcomes = run?.items.flatMap((item) => item.cleanupOutcomes ?? []) ?? [];
+  return {
+    recycled: outcomes.filter((outcome) => outcome.state === "recycled").length,
+    retained: outcomes.filter((outcome) => outcome.state === "retained").length,
+    cleanupFailed: outcomes.filter((outcome) => outcome.state === "failed").length,
+    recoveryNeeded: outcomes.filter((outcome) => outcome.state === "recovery-needed").length,
   };
 }
 export function elapsedRun(run: RunSnapshot | null, now: number): string {
