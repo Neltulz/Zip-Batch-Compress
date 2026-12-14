@@ -1,0 +1,5 @@
+# Preserve the exact upstream bytes pinned by 7zip/distribution.json.
+src-tauri/resources/7zip/7z.exe binary
+src-tauri/resources/7zip/7z.dll binary
+src-tauri/resources/7zip/License.txt -text
+src-tauri/resources/7zip/COPYING.LESSER.txt -text

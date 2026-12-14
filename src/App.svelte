@@ -6,7 +6,9 @@
   import SharedInfoTooltip from "./lib/components/ui/SharedInfoTooltip.svelte";
   import { AlertDialog } from "./lib/components/ui/overlays";
   import { Button, Select } from "./lib/components/ui/forms";
-  import { appendUsableSessionRecovery, applySessionSafely, captureSessionSnapshot, createEmptySessionSnapshot, hasSessionItems, listUsableSessionRecoveries, loadCurrentSession, preserveRawSessionBackup, SessionRecoveryError, type SessionSnapshot } from "./lib/session-recovery";
+  import { getQueueRun, invalidateQueueRun } from "./lib/queue-native";
+  import { runIsBusy } from "./lib/queue-run";
+  import { appendUsableSessionRecovery, applySessionSafely, captureSessionSnapshot, createEmptySessionSnapshot, encodeSessionDialogChoice, findSessionDialogChoice, hasSessionItems, inspectStartupSession, listUsableSessionRecoveries, loadCurrentSession, preserveRawSessionBackup, SessionRecoveryError, type SessionSnapshot } from "./lib/session-recovery";
 
   let theme = $state<ThemePreference>("system");
   let error = $state("");
@@ -35,17 +37,9 @@
   function clearLastDrop() {
     compressor?.clearInputs();
   }
-  function uniqueSessions(sessions: readonly SessionSnapshot[]): SessionSnapshot[] {
-    const seen = new Set<string>();
-    return sessions.filter((snapshot) => {
-      if (!hasSessionItems(snapshot)) return false;
-      const fingerprint = JSON.stringify(snapshot.values);
-      if (seen.has(fingerprint)) return false;
-      seen.add(fingerprint); return true;
-    });
-  }
-  function openPreviousSession() {
+  async function openPreviousSession() {
     try {
+      if ((compressor && !compressor.canReplaceWorkspace()) || runIsBusy(await getQueueRun()) || (compressor && !compressor.canReplaceWorkspace())) { error = "Finish or cancel pending operations and confirmations before restoring a session."; return; }
       const available = listUsableSessionRecoveries(localStorage);
       sessionChoices = [...available.snapshots];
       selectedSession = "0";
@@ -56,12 +50,17 @@
   }
   async function applySession(restore: boolean) {
     if (sessionBusy) return;
-    const selected = sessionChoices[Number(selectedSession)];
+    const selected = /^\d+$/.test(selectedSession) ? sessionChoices[Number(selectedSession)] : undefined;
     if (restore && !selected) { sessionError = "Choose a session to restore."; return; }
     sessionBusy = true; sessionError = "";
     const wasReady = workspaceReady;
     try {
-      if (wasReady) { await tick(); workspaceReady = false; await tick(); }
+      if ((compressor && !compressor.canReplaceWorkspace()) || runIsBusy(await getQueueRun()) || (compressor && !compressor.canReplaceWorkspace())) { sessionError = "Finish or cancel pending operations and confirmations before replacing the workspace."; return; }
+      await invalidateQueueRun();
+      if (wasReady) await tick();
+      // A native drop or another confirmation may start while commands are pending.
+      // From this check through backup and teardown, do not yield to more work.
+      if (compressor && !compressor.canReplaceWorkspace()) { sessionError = "Finish or cancel pending operations and confirmations before replacing the workspace."; return; }
       let current: SessionSnapshot | null = null;
       let journal: SessionSnapshot | null = null;
       let unreadable = false;
@@ -71,13 +70,20 @@
       let recoveryWarning = false;
       if (current && hasSessionItems(current)) recoveryWarning = appendUsableSessionRecovery(localStorage, current) || recoveryWarning;
       if (journal && hasSessionItems(journal)) recoveryWarning = appendUsableSessionRecovery(localStorage, journal) || recoveryWarning;
+      // Teardown flushes the live journal, so preserve all previous data first.
+      if (wasReady) { workspaceReady = false; await tick(); }
       sessionStorage.removeItem("open-dialog:hmr:v1");
       const target = restore && selected ? selected : createEmptySessionSnapshot();
       const oldMarker = sessionStorage.getItem(sessionMarker);
       sessionStorage.setItem(sessionMarker, "active");
       try { applySessionSafely(localStorage, target); }
       catch (caught) {
-        try { if (oldMarker === null) sessionStorage.removeItem(sessionMarker); else sessionStorage.setItem(sessionMarker, oldMarker); }
+        try {
+          // A partial rollback may still have individually valid, mixed keys.
+          // Do not resume that workspace automatically after hot reload.
+          if (oldMarker === null || (caught instanceof SessionRecoveryError && caught.rollbackFailed)) sessionStorage.removeItem(sessionMarker);
+          else sessionStorage.setItem(sessionMarker, oldMarker);
+        }
         catch { /* Workspace rollback is handled separately. */ }
         throw caught;
       }
@@ -95,51 +101,47 @@
     document.documentElement.dataset.theme = theme;
     try {
       const active = sessionStorage.getItem(sessionMarker) === "active";
-      if (active) {
+      const { snapshots, problems, requiresChoice } = inspectStartupSession(localStorage, active);
+      sessionChoices = [...snapshots];
+      if (problems.length) error = `Could not read ${problems.join(", ")}; the original data was retained.`;
+      if (requiresChoice) { sessionMode = "startup"; sessionOpen = true; }
+      else if (active) {
         workspaceReady = true;
         const savedDialog = sessionStorage.getItem(restoreDialogKey);
         if (savedDialog !== null) {
-          const parsed: unknown = JSON.parse(savedDialog);
-          if (typeof parsed !== "string" || !/^\d+$/.test(parsed)) throw new Error("Invalid restore dialog state.");
-          openPreviousSession();
-          if (Number(parsed) < sessionChoices.length) selectedSession = parsed;
+          void openPreviousSession().then(() => {
+            if (!sessionOpen || sessionMode !== "manual") return;
+            const index = findSessionDialogChoice(sessionChoices, savedDialog);
+            selectedSession = index === null ? "" : String(index);
+            if (index === null) sessionError = "The previously selected session is no longer available. Choose a session again.";
+          });
         }
       } else {
-        const candidates: SessionSnapshot[] = [];
-        const problems: string[] = [];
-        try { candidates.push(captureSessionSnapshot(localStorage)); } catch { problems.push("current workspace"); }
-        try { const journal = loadCurrentSession(localStorage); if (journal) candidates.push(journal); } catch { problems.push("session journal"); }
-        try { const available = listUsableSessionRecoveries(localStorage); candidates.push(...available.snapshots); if (available.warning) problems.push("some saved sessions"); } catch { problems.push("saved sessions"); }
-        sessionChoices = uniqueSessions(candidates);
-        if (problems.length) error = `Could not read ${problems.join(", ")}; the original data was retained.`;
-        if (sessionChoices.length) { sessionMode = "startup"; sessionOpen = true; }
-        else {
-          if (problems.includes("current workspace") || problems.includes("session journal")) {
-            try { preserveRawSessionBackup(localStorage); }
-            catch (caught) {
-              error = caught instanceof Error ? caught.message : "Could not preserve the unreadable session data.";
-              return;
-            }
-          }
-          sessionStorage.setItem(sessionMarker, "active"); workspaceReady = true;
-        }
+        sessionStorage.setItem(sessionMarker, "active"); workspaceReady = true;
       }
       sessionUiReady = true;
     } catch (caught) {
       error = caught instanceof Error ? caught.message : "Could not inspect saved sessions.";
-      workspaceReady = true;
+      // Do not mount storage-writing components after an unreadable startup state.
+      workspaceReady = false;
+      sessionMode = "startup";
+      sessionError = error;
+      sessionOpen = true;
     }
   });
   $effect(() => {
     if (!sessionUiReady) return;
     try {
-      if (sessionOpen && sessionMode === "manual") sessionStorage.setItem(restoreDialogKey, JSON.stringify(selectedSession));
+      if (sessionOpen && sessionMode === "manual") {
+        const selected = /^\d+$/.test(selectedSession) ? sessionChoices[Number(selectedSession)] : undefined;
+        sessionStorage.setItem(restoreDialogKey, selected ? encodeSessionDialogChoice(selected) : "null");
+      }
       else sessionStorage.removeItem(restoreDialogKey);
     } catch { error = "Could not save the restore dialog for hot reload."; }
   });
 </script>
 
-<TitleBar onClear={clearLastDrop} onRestore={openPreviousSession} {theme} onThemeChange={updateTheme} />
+<TitleBar onClear={clearLastDrop} onRestore={() => void openPreviousSession()} {theme} onThemeChange={updateTheme} />
 {#if error}<p class="error" role="alert">{error}</p>{/if}
 <main>{#if workspaceReady}<CompressorView bind:this={compressor} />{/if}</main>
 <SharedInfoTooltip />
@@ -147,8 +149,8 @@
 <AlertDialog.Root open={sessionOpen} onOpenChange={(open) => { if (!open && sessionMode === "manual" && !sessionBusy) sessionOpen = false; }}>
   <AlertDialog.Content>
     <AlertDialog.Title>{sessionMode === "startup" ? "Resume a previous session?" : "Restore a previous session?"}</AlertDialog.Title>
-    <AlertDialog.Description>{sessionChoices.length ? (sessionMode === "startup" ? "Choose a saved session to continue, or start fresh. Saved sessions remain available from the File menu." : "Restoring replaces the current file list and queue. Your current session will be saved for later.") : "There are no previous sessions to restore yet."}</AlertDialog.Description>
-    {#if sessionChoices.length > 1}<Select options={sessionOptions} bind:value={selectedSession} label="Saved session" />{/if}
+    <AlertDialog.Description>{sessionChoices.length ? (sessionMode === "startup" ? "Choose a saved session to continue, or start fresh. Saved sessions remain available from the File menu." : "Restoring replaces the current file list and queue. Your current session will be saved for later.") : sessionMode === "startup" ? "The saved workspace could not be read. Start fresh preserves its stored data in a recovery backup before opening an empty file list and queue." : "There are no previous sessions to restore yet."}</AlertDialog.Description>
+    {#if sessionChoices.length > 1 || (sessionChoices.length > 0 && selectedSession === "")}<Select options={sessionOptions} bind:value={selectedSession} label="Saved session" />{/if}
     {#if sessionError}<p class="session-error" role="alert">{sessionError}</p>{/if}
     <div class="ui-dialog-actions">
       {#if sessionMode === "startup"}<Button disabled={sessionBusy} onclick={() => void applySession(false)}>Start fresh</Button>{:else}<AlertDialog.Cancel disabled={sessionBusy}>Cancel</AlertDialog.Cancel>{/if}

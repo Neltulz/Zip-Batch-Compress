@@ -1,9 +1,13 @@
 <script lang="ts">
-  type QueueState = "Ready" | "Compressing" | "Paused" | "Finished";
+  import type { QueueStatusState } from "./lib/queue-run";
   type Props = {
-    state?: QueueState;
+    state?: QueueStatusState;
     total?: number;
+    previousRun?: boolean;
+    runTotal?: number;
     completed?: number;
+    created?: number;
+    reused?: number;
     failed?: number;
     active?: number;
     maxActive?: number;
@@ -13,17 +17,19 @@
   };
 
   let {
-    state = "Ready", total = 0, completed = 0, failed = 0,
+    state = "Ready", total = 0, previousRun = false, runTotal = 0, completed = 0, created = 0, reused = 0, failed = 0,
     active = 0, maxActive = 0, progress = 0, elapsed = "", error = "",
   }: Props = $props();
 </script>
 
 <footer class="status-bar" aria-label="Application status">
-  <div class="status-items" aria-live="polite">
-    <span>{state}</span>
+  <div class="status-items">
+    <span aria-live="polite" aria-atomic="true">{previousRun ? "Last run: " : ""}{state}</span>
     <span>Queue: {total}</span>
     {#if state !== "Ready"}
-      <span>Completed: {completed}</span>
+      <span>Completed: {completed} of {runTotal}</span>
+      <span>New archives: {created}</span>
+      <span>Reused archives: {reused}</span>
       {#if failed > 0}<span class="attention">Failed: {failed}</span>{/if}
       {#if state === "Compressing"}<span>Active: {active} of {maxActive}</span>{/if}
       <span>{progress}%</span>

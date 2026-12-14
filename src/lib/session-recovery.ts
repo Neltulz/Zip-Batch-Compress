@@ -194,6 +194,41 @@ function workspaceFingerprint(snapshot: SessionSnapshot): string {
   return JSON.stringify(SESSION_STORAGE_KEYS.map((key) => snapshot.values[key]));
 }
 
+/** Non-cryptographic identity for temporary dialog state, never archive verification. */
+function sessionChoiceFingerprint(snapshot: SessionSnapshot): string {
+  const text = workspaceFingerprint(validateSnapshot(snapshot));
+  let a = 1779033703, b = 3144134277, c = 1013904242, d = 2773480762;
+  for (let index = 0; index < text.length; index++) {
+    const value = text.charCodeAt(index);
+    a = b ^ Math.imul(a ^ value, 597399067);
+    b = c ^ Math.imul(b ^ value, 2869860233);
+    c = d ^ Math.imul(c ^ value, 951274213);
+    d = a ^ Math.imul(d ^ value, 2716044179);
+  }
+  a = Math.imul(c ^ (a >>> 18), 597399067);
+  b = Math.imul(d ^ (b >>> 22), 2869860233);
+  c = Math.imul(a ^ (c >>> 17), 951274213);
+  d = Math.imul(b ^ (d >>> 19), 2716044179);
+  return [a ^ b ^ c ^ d, b ^ a, c ^ a, d ^ a]
+    .map((part) => (part >>> 0).toString(16).padStart(8, "0")).join("");
+}
+
+/** Store only an identity, rather than duplicating an arbitrarily large workspace. */
+export function encodeSessionDialogChoice(snapshot: SessionSnapshot): string {
+  return JSON.stringify({ version: 1, fingerprint: sessionChoiceFingerprint(snapshot) });
+}
+
+/** Stale or malformed choices never fall back to a different workspace's index. */
+export function findSessionDialogChoice(snapshots: readonly SessionSnapshot[], saved: string): number | null {
+  let value: unknown;
+  try { value = JSON.parse(saved); } catch { return null; }
+  if (!isRecord(value) || value.version !== 1 || Object.keys(value).length !== 2 ||
+      typeof value.fingerprint !== "string" || !/^[0-9a-f]{32}$/.test(value.fingerprint)) return null;
+  const matching = snapshots.map((snapshot, index) => ({ index, fingerprint: sessionChoiceFingerprint(snapshot) }))
+    .filter((item) => item.fingerprint === value.fingerprint);
+  return matching.length === 1 ? matching[0].index : null;
+}
+
 function newestDistinctSnapshots(snapshots: readonly SessionSnapshot[]): readonly SessionSnapshot[] {
   const newestFirst = [...snapshots].sort((a, b) => Date.parse(b.capturedAt) - Date.parse(a.capturedAt));
   const seen = new Set<string>();
@@ -222,14 +257,47 @@ function loadEmergencyRecoveries(storage: Storage): SessionSnapshot[] {
   return value.snapshots.map((snapshot: unknown) => validateSnapshot(snapshot));
 }
 
-/** Recover valid collections independently without modifying damaged collections. */
+/** Include the last-used workspace journal, newest first, without changing saved data. */
 export function listUsableSessionRecoveries(storage: Storage): { snapshots: readonly SessionSnapshot[]; warning: boolean } {
   const snapshots: SessionSnapshot[] = [];
   let warning = false;
-  try { snapshots.push(...loadSessionArchive(storage)); } catch { warning = true; }
+  // One damaged or newer-format member must not hide valid siblings. Keep the
+  // collection untouched; writes still use the strict loaders below.
+  const collectArchive = (key: string) => {
+    try {
+      const saved = storage.getItem(key);
+      if (saved === null) return;
+      const value: unknown = JSON.parse(saved);
+      if (!isRecord(value) || value.version !== 1 || Object.keys(value).length !== 2 || !Array.isArray(value.snapshots)) {
+        warning = true;
+        return;
+      }
+      for (const candidate of value.snapshots) {
+        try { snapshots.push(validateSnapshot(candidate)); }
+        catch { warning = true; }
+      }
+    } catch { warning = true; }
+  };
+  collectArchive(SESSION_RECOVERY_ARCHIVE_KEY);
   try { const original = loadSessionRecovery(storage); if (original) snapshots.push(original); } catch { warning = true; }
-  try { snapshots.push(...loadEmergencyRecoveries(storage)); } catch { warning = true; }
-  return { snapshots: newestDistinctSnapshots(snapshots), warning };
+  collectArchive(EMERGENCY_RECOVERY_KEY);
+  try { const current = loadCurrentSession(storage); if (current) snapshots.push(current); } catch { warning = true; }
+  return { snapshots: newestDistinctSnapshots(snapshots).filter(hasSessionItems), warning };
+}
+
+/** Active hot reloads resume directly only while the workspace and journal remain readable. */
+export function inspectStartupSession(storage: Storage, resumeActive = false): { snapshots: readonly SessionSnapshot[]; problems: string[]; requiresChoice: boolean } {
+  const candidates: SessionSnapshot[] = [];
+  const problems: string[] = [];
+  try { candidates.push(captureSessionSnapshot(storage)); } catch { problems.push("current workspace"); }
+  try { const journal = loadCurrentSession(storage); if (journal) candidates.push(journal); } catch { problems.push("session journal"); }
+  try {
+    const available = listUsableSessionRecoveries(storage);
+    candidates.push(...available.snapshots);
+    if (available.warning) problems.push("some saved sessions");
+  } catch { problems.push("saved sessions"); }
+  const snapshots = newestDistinctSnapshots(candidates).filter(hasSessionItems);
+  return { snapshots, problems, requiresChoice: (!resumeActive && snapshots.length > 0) || problems.includes("current workspace") || problems.includes("session journal") };
 }
 
 /** Preserve a session even if an older recovery collection is damaged. */
@@ -240,7 +308,8 @@ export function appendUsableSessionRecovery(storage: Storage, snapshot: SessionS
   catch {
     const emergency = loadEmergencyRecoveries(storage);
     const fingerprint = workspaceFingerprint(checked);
-    if (!emergency.some((item) => workspaceFingerprint(item) === fingerprint)) {
+    if (!emergency.some((item) => workspaceFingerprint(item) === fingerprint &&
+        Date.parse(item.capturedAt) >= Date.parse(checked.capturedAt))) {
       storage.setItem(EMERGENCY_RECOVERY_KEY, JSON.stringify({ version: 1, snapshots: [...emergency, checked] }));
     }
     return true;
@@ -248,8 +317,8 @@ export function appendUsableSessionRecovery(storage: Storage, snapshot: SessionS
 }
 
 /**
- * Keep all existing archive entries and the original slot before adding a distinct
- * nonempty workspace. One atomic localStorage write either appends it or fails;
+ * Keep all existing archive entries and the original slot before adding a new or
+ * more recently used nonempty workspace. One atomic write appends it or fails;
  * there is no eviction or fallback that drops an older recovery to make room.
  */
 export function appendSessionRecovery(storage: Storage, snapshot: SessionSnapshot): readonly SessionSnapshot[] {
@@ -257,11 +326,16 @@ export function appendSessionRecovery(storage: Storage, snapshot: SessionSnapsho
   const archive = loadSessionArchive(storage);
   const original = loadSessionRecovery(storage);
   const next = [...archive];
-  const known = new Set(next.map(workspaceFingerprint));
+  const known = new Map<string, number>();
+  for (const item of next) {
+    const fingerprint = workspaceFingerprint(item);
+    known.set(fingerprint, Math.max(known.get(fingerprint) ?? -Infinity, Date.parse(item.capturedAt)));
+  }
   for (const candidate of original === null ? [checked] : [original, checked]) {
     const fingerprint = workspaceFingerprint(candidate);
-    if (known.has(fingerprint) || !hasSessionItems(candidate)) continue;
-    known.add(fingerprint);
+    const capturedAt = Date.parse(candidate.capturedAt);
+    if ((known.get(fingerprint) ?? -Infinity) >= capturedAt || !hasSessionItems(candidate)) continue;
+    known.set(fingerprint, capturedAt);
     next.push(candidate);
   }
   if (next.length !== archive.length) {

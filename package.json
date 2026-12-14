@@ -1,14 +1,15 @@
 {
   "name": "tauri-drag-drop",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
   "packageManager": "pnpm@12.29.0",
   "scripts": {
     "dev": "vite --host 127.0.0.1 --port 1420 --strictPort",
     "build": "svelte-check --tsconfig ./tsconfig.json && vite build",
     "tauri": "tauri",
-    "test": "node --experimental-strip-types --test tests/*.test.ts"
+    "test": "node --experimental-strip-types --test tests/*.test.ts",
+    "release:windows": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-windows-release.ps1"
   },
   "dependencies": {
     "@dnd-kit/abstract": "0.5.3",

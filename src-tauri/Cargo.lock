@@ -647,11 +647,15 @@ dependencies = [
 
 [[package]]
 name = "drag-drop-paths"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
+ "serde",
+ "sha2",
  "tauri",
  "tauri-build",
  "tauri-plugin-window-state",
+ "windows",
+ "windows-core 0.61.2",
 ]
 
 [[package]]

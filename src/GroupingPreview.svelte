@@ -7,7 +7,7 @@
 </script>
 
 <SettingGroup title="Related files" onReset={() => { enabled = true; }} isDefault={enabled}>
-  <SettingRow label="Include related files" info="Combine a primary file and matching companion files from the same folder into one archive. This is a preview; no files are scanned yet." onReset={() => { enabled = true; }} isDefault={enabled}>
+  <SettingRow label="Include related files" info="Combine a primary file and matching companion files from the same folder into one archive. Related files are scanned when the batch starts. A separately queued primary is never consumed as a companion." onReset={() => { enabled = true; }} isDefault={enabled}>
     {#snippet control({ labelId, descriptionId })}
       <Switch bind:checked={enabled} aria-labelledby={labelId} aria-describedby={descriptionId} />
     {/snippet}
@@ -15,7 +15,7 @@
 </SettingGroup>
 
 <div class="grouping">
-    <h3>Example rules</h3>
+    <h3>Companion rules</h3>
     <ScrollArea class="rules-scroll" orientation="horizontal" label="Example companion file rules">
       <table>
         <thead><tr><th scope="col">Primary file</th><th scope="col">Companion patterns</th></tr></thead>

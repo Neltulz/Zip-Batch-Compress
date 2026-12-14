@@ -84,6 +84,6 @@ export function loadQueue(storage: Storage): QueueItem[] {
   return value;
 }
 export function saveQueue(storage: Storage, queue: QueueItem[]): void {
-  if (!queue.every(isQueueItem) || uniqueQueueByPath(queue).length !== queue.length) throw new Error("Invalid queue");
+  if (!queue.every(isQueueItem) || new Set(queue.map((item) => item.id)).size !== queue.length || uniqueQueueByPath(queue).length !== queue.length) throw new Error("Invalid queue");
   storage.setItem(key, JSON.stringify(queue));
 }

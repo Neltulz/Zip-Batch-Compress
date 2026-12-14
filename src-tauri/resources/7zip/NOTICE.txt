@@ -1,0 +1,17 @@
+Zip Batch Compress includes unmodified parts of 7-Zip 26.06 (Windows x64):
+7z.exe and 7z.dll. 7-Zip Copyright (C) 1999-2026 Igor Pavlov.
+
+7-Zip is licensed under the GNU LGPL 2.1 or later, with the additional BSD
+licenses and unRAR restriction described in License.txt. The LGPL text is in
+COPYING.LESSER.txt. 7-Zip is a separate command-line process, not linked into
+Zip Batch Compress. These files retain their own licenses.
+
+Official site, license, and source code: https://www.7-zip.org/
+Distribution guidance: https://www.7-zip.org/faq.html (Developer FAQ)
+Corresponding unmodified source code for this bundled version:
+https://github.com/ip7z/7zip/releases/download/26.06/7z2606-src.tar.xz
+Source SHA-256: a4e374c8f864f51df48c2cfd0e1413ec3b2ea030deae852d6a655402ebb61ac4
+
+The binaries were extracted from the official 7z2606-x64.exe release asset.
+The release asset and bundled files are pinned in distribution.json.
+No system-wide 7-Zip installation or PATH lookup is required.

@@ -1,15 +1,26 @@
 # Zip Batch Compress
 
-Zip Batch Compress is an early batch compression preview. You can drop files and folders into a queue; it does not yet create archives or change your files.
+Zip Batch Compress is a Windows batch compressor built with Tauri, Svelte, and Rust. It creates 7z and zip archives using a bundled official 7-Zip command-line runtime.
 
 ## Open the app
 
-Double-click **Launch Zip Batch Compress.bat**. Keep the console window open while using the app. The first launch may take a few minutes.
+For an installed build, run the installer from `release/` and open **Zip Batch Compress** from the Start menu. It requires 64-bit Windows 10 or later and Microsoft Edge WebView2 Runtime; a separate 7-Zip installation is not needed.
+
+For development, double-click **Launch Zip Batch Compress.bat**. Keep the console window open while using the app. The first launch may take a few minutes.
 
 The launcher requires Node.js, pnpm, and Rust to be installed. See [launch instructions](TAURI-PROTOTYPE.md) if you need more detail.
 
 Choose **View → Theme** to use light, dark, or your system default appearance. The app remembers its window position and size.
 
-Drop files or folders onto the Files area, choose settings, and select **Move to queue**. New items start unchecked; use the checkboxes to choose what to queue. The queue and file list are saved locally. Compression and original-file actions are not available yet.
+Drop files or folders onto the Files area, choose settings, and select **Move to queue**. New items start unchecked; use the checkboxes to choose what to queue. Start runs the queued jobs in the background, with progress, results, logs, and cancellation. The queue and file list are saved locally.
+
+Archives are checked for expected entries and extracted SHA-256 content before publication or original-file cleanup. Existing destinations are never silently overwritten. Original actions require batch confirmation and run only after every queued archive passes verification. Review per-item results if cleanup partly succeeds. Clearing a list removes saved entries, not source files.
+
+Originals can be kept, moved to a subfolder, or sent to the Windows Recycle Bin. Recycling supports files and verified companion files; folder roots fail closed before any batch cleanup. Permanent deletion remains unavailable, and recycling never falls back to it. Shell records each original location for normal Recycle Bin restoration.
+
+The single batch confirmation explains the remaining Shell handoff race: a file can change or be replaced after its last identity, stream, and SHA-256 checks. Recycling requires briefly releasing the file lock. Use this action only when accepting that risk; cloud-folder removals, including Dropbox, can sync to other devices. Lock retries are bounded, and uncertain Shell outcomes require manual review rather than automatic replay.
+Interrupted operations may retain partial temporary archives; these are never used to authorize original-file cleanup.
 
 When you drop folders, you can add each folder as one item, add its immediate contents as a group, or add its files recursively as a group. Folder links are skipped when scanning. You can change the default behavior under **Settings → Folder drops**.
+
+Build the Windows installer with `pnpm release:windows`. See [release instructions](installer/README.md) for prerequisites, upgrade behavior, licensing, and verification limits.

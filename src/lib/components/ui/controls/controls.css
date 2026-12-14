@@ -111,7 +111,8 @@
 .ui-control-combobox-trigger svg,
 .ui-control-combobox-item svg { width: 1.3333rem; height: 1.3333rem; stroke: currentColor; stroke-width: 1.75; flex-shrink: 0; }
 .ui-control-combobox-content {
-  z-index: 100;
+  /* Use the same portal layer as Select and Popover, above dialogs. */
+  z-index: var(--ui-popover-z, 1050);
   min-width: var(--bits-combobox-anchor-width);
   max-width: calc(100vw - 1.3333rem);
   padding: 0.3333rem;

@@ -1,0 +1,22 @@
+Zip Batch Compress
+
+Requires 64-bit Windows 10 or later and Microsoft Edge WebView2 Runtime.
+The installer checks for WebView2; it does not download or install anything
+silently. Windows 11 and many Windows 10 computers already have this runtime.
+If needed, obtain the Evergreen Runtime from Microsoft's official site:
+https://developer.microsoft.com/microsoft-edge/webview2/
+
+The installer defaults to the current Windows user and can also be run for
+all users. It detects installations made with this application's stable
+Inno Setup AppId, refuses downgrades, and removes the previous version before
+copying the new program. Use the same user/all-users mode as the old install.
+Uninstall failures stop installation. No unrelated 7-Zip installation is
+changed. User settings, queues, and dropped files are not removed by uninstall.
+
+7-Zip 26.06 is bundled. No separate 7-Zip installation is needed.
+7-Zip is licensed under the GNU LGPL; see 7zip/NOTICE.txt, License.txt, and
+COPYING.LESSER.txt, and https://www.7-zip.org/ for source code.
+
+This build is unsigned. Its SHA-256 file can verify transfer integrity;
+it does not establish publisher identity. Review the source and build locally
+if publisher signing is required.

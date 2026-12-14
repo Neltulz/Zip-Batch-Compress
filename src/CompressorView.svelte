@@ -27,6 +27,7 @@
   import InfoTooltip from "./lib/components/ui/InfoTooltip.svelte";
   import QueueStatusBar from "./QueueStatusBar.svelte";
   import DuplicateNotice from "./DuplicateNotice.svelte";
+  import SourceReviewDialog from "./SourceReviewDialog.svelte";
   import type { DuplicateItem } from "./lib/duplicate-item";
   import { panelResize } from "./lib/panel-resize";
   import { Tabs, Toolbar } from "./lib/components/ui/navigation";
@@ -44,6 +45,9 @@
   import GroupHeader from "./lib/components/ui/GroupHeader.svelte";
   import { loadSettings, saveSettings, type SettingsSnapshot } from "./lib/settings-storage";
   import { archiveFormats, isArchiveFormat, methodsByFormat, resolvedMethod, dictionarySizes, wordSizes, ppmdMemorySizes, ppmdOrders, solidModes, threadCounts, defaultCompressionOptions, effectiveCompressionOptions, type ArchiveFormat } from "./lib/compression-options";
+  import { cleanupOriginals, getQueueRun, observeQueueRun, reviewOriginals, startQueue, stopQueue } from "./lib/queue-native";
+  import type { SourceReview } from "./lib/source-review";
+  import { elapsedRun, newerRun, queueMatchesRun, queueRunStatus, runCounts, runIsBusy, runOutcomeNotice, type RunSnapshot } from "./lib/queue-run";
 
   let compression = $state("Normal");
   let archiveFormat = $state<ArchiveFormat>("7z");
@@ -118,7 +122,31 @@
   let inputRemovalMode = $state<"selected" | "all" | "group">("selected");
   let inputRemovalTargets = $state<string[]>([]);
   let inputRemovalError = $state("");
-  const queueProcessingAvailable = false;
+  let run = $state<RunSnapshot | null>(null);
+  let runReady = $state(false);
+  let runCommandBusy = $state(false);
+  let runError = $state("");
+  let startConfirmOpen = $state(false);
+  let startItems = $state<QueueItem[]>([]);
+  let startParallel = $state(6);
+  let cleanupConfirmOpen = $state(false);
+  let cleanupAction = $state("");
+  let sourceReviewOpen = $state(false);
+  let sourceReviewBusy = $state(false);
+  let sourceReviewError = $state("");
+  let sourceReview = $state<SourceReview | null>(null);
+  const recycleWarning = "Recycle Bin supports files and verified companion files. If any original selected for recycling is a folder, cleanup is rejected for the entire batch and all originals are retained; choose Keep originals or Move to subfolder for folders. A file changed or replaced after the final check may be recycled even if that version is not in the archive. Recycling files in Dropbox or another cloud folder can sync deletions to other devices. Recycling never falls back to permanent deletion.";
+  let runNow = $state(Date.now());
+  const processing = $derived(runIsBusy(run));
+  const cleanupAllowed = $derived(run?.cleanupAvailable === true && queueMatchesRun(run, queue));
+  const sourceReviewAllowed = $derived((run?.cleanupCount ?? 0) > 0 && !processing && queueMatchesRun(run, queue));
+  const queueLocked = $derived(!runReady || processing || runCommandBusy || startConfirmOpen || sourceReviewOpen);
+  const counts = $derived(runCounts(run));
+  const runResults = $derived(new Map(run?.items.map((item) => [item.id, item]) ?? []));
+  const elapsed = $derived(elapsedRun(run, runNow));
+  const status = $derived(queueRunStatus(run, queue.length));
+  const outcomeNotice = $derived(runOutcomeNotice(run));
+  const startActions = $derived(Array.from(new Set(startItems.map((item) => item.settings.originalAction))).map((action) => ({ action, count: startItems.filter((item) => item.settings.originalAction === action).length })));
   let dropZone = $state<HTMLDivElement>();
   let filesPanel = $state<HTMLElement | null>(null);
   let fileViewport = $state<HTMLElement | null>(null);
@@ -174,7 +202,7 @@
   const orderOptions = selectOptions(ppmdOrders);
   const solidOptions = selectOptions(solidModes);
   let threadOptions = $derived(selectOptions(compressionSettings.method === "LZMA" ? threadCounts.slice(0, 3) : threadCounts));
-  const originalOptions = ["Recycle Bin", "Move to subfolder", "Keep originals"].map((value) => ({ value, label: value }));
+  const originalOptions = selectOptions(["Recycle Bin", "Move to subfolder", "Keep originals"]);
   const destinationOptions = [
     { value: "source", label: "Same folder as source" },
     { value: "subfolder", label: "Subfolder of source" },
@@ -441,7 +469,7 @@
         const content = list?.closest<HTMLElement>(".panel-content");
         if (content) {
           const contentStyle = getComputedStyle(content);
-          fileListHeight = list.scrollHeight + (parseFloat(contentStyle.paddingTop) || 0) + (parseFloat(contentStyle.paddingBottom) || 0);
+          fileListHeight = (list?.scrollHeight ?? 0) + (parseFloat(contentStyle.paddingTop) || 0) + (parseFloat(contentStyle.paddingBottom) || 0);
         }
         const text = list?.querySelector<HTMLElement>(".input-path");
         if (!text) return;
@@ -921,6 +949,7 @@
   }
 
   function updateQueue(next: QueueItem[]): boolean {
+    if (queueLocked) { operationError = "Wait for the queue operation to finish before changing queued items."; return false; }
     if (!groupStorageReady) { operationError = "Groups could not be restored; queue changes are unavailable."; return false; }
     if (!queueStorageReady) { operationError = "The saved queue could not be restored; it was retained."; return false; }
     try {
@@ -963,6 +992,7 @@
   }
 
   function requestMove(direction: "queue" | "files", targets: string[]) {
+    if (queueLocked) { operationError = "Wait for the queue operation to finish before moving queue items."; return; }
     if (!targets.length || !inputStorageReady || !queueStorageReady) return;
     moveDirection = direction;
     moveTargets = [...targets];
@@ -979,6 +1009,7 @@
   }
 
   function movePathsToQueue(requestedPaths: string[]) {
+    if (queueLocked) { operationError = "Wait for the queue operation to finish before changing queued items."; return; }
     if (!inputStorageReady || !queueStorageReady || !requestedPaths.length) return;
     if (typeof parallel !== "number" || !Number.isInteger(parallel) || parallel < 1 || parallel > 6) {
       operationError = "Parallel jobs must be a whole number between 1 and 6.";
@@ -1074,6 +1105,7 @@
   }
 
   function moveQueueItemsToFiles(ids: string[]): boolean {
+    if (queueLocked) { operationError = "Wait for the queue operation to finish before moving queue items."; return false; }
     if (!inputStorageReady || !queueStorageReady || !ids.length) return false;
     const movingIds = new Set(ids);
     const moving = queue.filter((item) => movingIds.has(item.id));
@@ -1122,6 +1154,86 @@
   function persistWidths(left: number, right: number) {
     try { savePanelWidths(localStorage, { left, right }); widthError = ""; }
     catch { widthError = "Could not save panel widths."; }
+  }
+
+  function receiveRun(next: RunSnapshot | null) {
+    if (next && newerRun(run, next)) run = next;
+    runReady = true;
+    if (runError.startsWith("Could not connect to queue updates:") || runError.startsWith("Could not read native queue state:")) runError = "";
+    if (runIsBusy(run)) queueSelectionMode = false;
+  }
+  export function canReplaceWorkspace(): boolean {
+    return runReady && !processing && !runCommandBusy && !startConfirmOpen && !cleanupConfirmOpen && !sourceReviewOpen &&
+      !processingDrops && activeDrop === null && incomingDrops.length === 0 && !folderScanning && !folderChoiceOpen &&
+      !clearQueueOpen && !queueRemovalOpen && !moveConfirmOpen && !inputRemovalOpen &&
+      !internalGroupMoveOpen && !groupCreateConflictOpen && !duplicateDialogOpen;
+  }
+  function nativeError(error: unknown): string {
+    return typeof error === "string" ? error : error instanceof Error ? error.message : "The native operation failed.";
+  }
+  function groupDestinationName(destination: DropDestination): string {
+    return destination.kind === "group" ? groups.find((group) => group.id === destination.groupId)?.name ?? "this group" : "this group";
+  }
+  async function refreshRun() {
+    try { receiveRun(await getQueueRun()); runError = ""; }
+    catch (error) { runReady = false; runError = `Could not read native queue state: ${nativeError(error)}`; }
+  }
+  onMount(() => {
+    const dispose = observeQueueRun(receiveRun, (error) => { runReady = false; runError = `Could not connect to queue updates: ${nativeError(error)}`; });
+    const timer = setInterval(() => { runNow = Date.now(); }, 1000);
+    return () => { dispose(); clearInterval(timer); };
+  });
+  function requestStartQueue() {
+    if (queueLocked || !queue.length || !queueStorageReady || !inputStorageReady) return;
+    if (typeof parallel !== "number" || !Number.isInteger(parallel) || parallel < 1 || parallel > 6) { runError = "Parallel jobs must be a whole number between 1 and 6."; return; }
+    startItems = structuredClone($state.snapshot(queue));
+    startParallel = parallel;
+    runError = "";
+    startConfirmOpen = true;
+  }
+  async function confirmStartQueue() {
+    if (runCommandBusy || processing) return;
+    runCommandBusy = true;
+    try {
+      receiveRun(await startQueue(startItems, startParallel));
+      startConfirmOpen = false;
+      runError = "";
+    } catch (error) {
+      const message = `Could not confirm queue start: ${nativeError(error)}`;
+      await refreshRun();
+      if (processing) startConfirmOpen = false;
+      runError = message;
+    } finally { runCommandBusy = false; }
+  }
+  async function requestStopQueue() {
+    if (!processing || runCommandBusy) return;
+    runCommandBusy = true;
+    try { receiveRun(await stopQueue()); runError = ""; }
+    catch (error) { const message = `Could not confirm cancellation: ${nativeError(error)}`; await refreshRun(); runError = message; }
+    finally { runCommandBusy = false; }
+  }
+  async function confirmCleanup() {
+    if (!run || !cleanupAllowed || queueLocked || cleanupAction !== "recycle") return;
+    const runId = run.runId;
+    runCommandBusy = true;
+    try { receiveRun(await cleanupOriginals(runId, "recycle", queue.map(({ id, path }) => ({ id, path })))); cleanupConfirmOpen = false; runError = ""; }
+    catch (error) { const message = `Could not confirm original cleanup: ${nativeError(error)}`; await refreshRun(); runError = message; }
+    finally { runCommandBusy = false; }
+  }
+  async function requestSourceReview() {
+    if (!run || !sourceReviewAllowed || sourceReviewBusy || runCommandBusy) return;
+    const runId = run.runId;
+    const scope = queue.map(({ id, path }) => ({ id, path }));
+    sourceReviewOpen = true;
+    sourceReviewBusy = true;
+    sourceReviewError = "";
+    sourceReview = null;
+    try {
+      const report = await reviewOriginals(runId, scope);
+      if (run?.runId === report.runId && queueMatchesRun(run, queue)) sourceReview = report;
+      else sourceReviewError = "The displayed queue changed during source review. Compare the current verified run again.";
+    } catch (error) { sourceReviewError = `Could not compare sources: ${nativeError(error)}`; }
+    finally { sourceReviewBusy = false; }
   }
 </script>
 
@@ -1307,7 +1419,7 @@
                 </SettingRow>
               </SettingGroup>
               <SettingGroup title="Original files" onReset={resetOriginals} isDefault={originalsAreDefault}>
-                <SettingRow label="Originals after verification" onReset={() => { originalAction = "Move to subfolder"; }} isDefault={originalAction === "Move to subfolder"}>
+                <SettingRow label="Originals after verification" info="Original actions begin only after archive verification and a final source check. Recycle Bin supports files and verified companion files; a folder selected for recycling rejects cleanup for the entire batch. Choose Keep originals or Move to subfolder for folders. The batch confirmation explains the risk of changes after the final check." onReset={() => { originalAction = "Move to subfolder"; }} isDefault={originalAction === "Move to subfolder"}>
                   {#snippet control({ labelId, descriptionId })}
                     <Select options={originalOptions} bind:value={originalAction} triggerProps={{ "aria-labelledby": labelId, "aria-describedby": descriptionId }} />
                   {/snippet}
@@ -1334,12 +1446,12 @@
                   {/snippet}
                 </SettingRow>
               </SettingGroup>
-              <div class="settings-snapshot"><span>Settings apply when added to queue</span><InfoTooltip label="About queued settings" text="Each queue item retains the settings selected when it was added. Compression and file handling are not connected yet." /></div>
+              <div class="settings-snapshot"><span>Settings apply when added to queue</span><InfoTooltip label="About queued settings" text="Each item retains its queued settings. Parallel jobs applies to the entire queue when Start is confirmed. Groups organize the list; each queued item creates its own archive." /></div>
               </Tabs.Content>
               <Tabs.Content value="related" class="settings-tab-content" tabindex={-1}>
                 <GroupingPreview bind:enabled={relatedEnabled} />
               </Tabs.Content>
-              <div class="preview-hint"><span>Queue preview</span><InfoTooltip label="About this preview" text="Dropped paths and queued settings are saved locally. Compression and file handling are not connected yet." /></div>
+              <div class="preview-hint"><span>Verified batch compression</span><InfoTooltip label="About queue processing" text="All items must verify before any original action begins. A failure or cancellation before cleanup retains every original. Once cleanup begins, review each original-file outcome. Restoring a saved queue does not restore verification results." /></div>
             </div>
           </ScrollArea>
           </div>
@@ -1356,7 +1468,7 @@
             <span class="count">{#if queueSelectionMode}{selectedQueueIds.length} / {queue.length} selected{:else}{queue.length} items{/if}</span>
             <div class="bulk-edit-toggle">
               <label for="queue-bulk-edit">Bulk edit</label>
-              <Switch id="queue-bulk-edit" bind:checked={queueSelectionMode} disabled={!queue.length && !queueSelectionMode} />
+              <Switch id="queue-bulk-edit" bind:checked={queueSelectionMode} disabled={(queueLocked && !queueSelectionMode) || (!queue.length && !queueSelectionMode)} />
             </div>
           </div>
         </div>
@@ -1375,7 +1487,7 @@
             {#if queueSelectionMode}
             <Toolbar.Button class="toolbar-action toolbar-danger" aria-label="Remove selected items from queue" data-info-tooltip="Remove selected items from queue" disabled={!selectedQueueIds.length || !queueStorageReady} onclick={requestQueueRemoval}><ListMinus size="1.25em" aria-hidden="true" /><span class="toolbar-label">Remove</span></Toolbar.Button>
             {/if}
-            <Toolbar.Button bind:ref={clearQueueButton} class="toolbar-action toolbar-danger" aria-label="Clear queue" data-info-tooltip="Clear queue" disabled={!queueStorageReady} onclick={() => { clearQueueError = ""; clearQueueOpen = true; }}><ListX size="1.25em" aria-hidden="true" /><span class="toolbar-label">Clear queue</span></Toolbar.Button>
+            <Toolbar.Button bind:ref={clearQueueButton} class="toolbar-action toolbar-danger" aria-label="Clear queue" data-info-tooltip="Clear queue" disabled={!queueStorageReady || queueLocked} onclick={() => { clearQueueError = ""; clearQueueOpen = true; }}><ListX size="1.25em" aria-hidden="true" /><span class="toolbar-label">Clear queue</span></Toolbar.Button>
           </Toolbar.Root>
           </div>
         {/if}
@@ -1405,6 +1517,7 @@
                             <input type="checkbox" aria-label={`Select ${queueTooltip(item)}`} checked={selectedQueueIdSet.has(item.id)} disabled={!queueSelectionMode} onclick={(event) => selectQueueFromClick(item.id, event.currentTarget.checked, event.shiftKey)} />
                             <span class="input-path queue-path" aria-hidden="true"><span class="input-path-content"><span class="path-directory">{displayPath.directory}</span><span class="path-filename">{displayPath.filename}</span></span></span>
                             <span class="queue-meta">
+                              {#if runResults.get(item.id)?.path === item.path}<span class="method-badge" title={runResults.get(item.id)?.message}>{runResults.get(item.id)?.state}</span>{/if}
                               <span class="compression-badge">{item.settings.compression === "Max" ? "Maximum" : item.settings.compression}</span>
                               <span class="method-badge">{resolvedMethod(item.settings.archiveFormat ?? "7z", item.settings.compression, item.settings.compressionOptions?.method ?? "Automatic")}</span>
                             </span>
@@ -1425,19 +1538,20 @@
         </div>
         {#if !queueSelectionMode}
         <div class="queue-fixed">
-              <div class="actions"><Button disabled><Square size="1.25em" aria-hidden="true" />Stop queue</Button></div>
+              <div class="actions"><Button disabled={!processing || runCommandBusy || run?.state === "cancelling" || run?.state === "cleaning"} onclick={() => void requestStopQueue()}><Square size="1.25em" aria-hidden="true" />{run?.state === "cancelling" ? "Stopping…" : "Stop queue"}</Button></div>
               <div class="card progress-card">
-                <div class="list-heading"><h3>Overall progress</h3><span>0%</span></div>
-                <Progress.Root value={0} aria-label="Overall progress" />
-                <p>Ready. Waiting for files.</p>
+                <div class="list-heading"><h3>Overall progress</h3><span>{counts.progress}%</span></div>
+                <Progress.Root value={counts.progress} aria-label="Overall progress" />
+                <p>{run ? `${status.previousRun ? "Last run: " : ""}${status.state}. ${counts.completed} of ${status.runTotal} completed; ${counts.failed} failed.` : "Ready. Waiting for files."}{#if outcomeNotice} {outcomeNotice}{/if}</p>
               </div>
               <div class="card activity">
-                <div class="list-heading"><h3>Activity log</h3><span>0 entries</span></div>
-                <div class="log" role="log" aria-label="Activity log">No activity yet.</div>
+                <div class="list-heading"><h3>Activity log</h3><span>{run?.logs.length ?? 0} entries</span></div>
+                <div class="log" role="log" aria-label="Activity log">{run?.logs.join("\n") || "No activity yet."}</div>
               </div>
-              <Button disabled>Clean up originals...</Button>
+              <Button disabled={queueLocked || !cleanupAllowed} onclick={() => { cleanupAction = ""; cleanupConfirmOpen = true; }}>Clean up originals...</Button>
+              <Button disabled={queueLocked || !sourceReviewAllowed} onclick={() => void requestSourceReview()}>Review retained originals...</Button>
         </div>
-        <div class="panel-footer"><Button variant="primary" disabled={queueSelectionMode || !queueProcessingAvailable || !queue.length} data-info-tooltip={queueSelectionMode ? "Exit selection mode before starting the queue" : "Starting the queue is not available yet"}><Play size="1.25em" aria-hidden="true" />Start queue</Button></div>
+        <div class="panel-footer"><Button variant="primary" disabled={queueSelectionMode || queueLocked || !queue.length || !queueStorageReady || !inputStorageReady} onclick={requestStartQueue}><Play size="1.25em" aria-hidden="true" />Start queue</Button></div>
         {:else}
         <div class="panel-footer file-footer">
           <Button variant="primary" disabled={!selectedQueueIds.length || !inputStorageReady || !queueStorageReady} onclick={moveQueueToFiles}><ArrowLeft size="1.25em" aria-hidden="true" />Move back to Files ({selectedQueueIds.length}/{queue.length})</Button>
@@ -1452,8 +1566,40 @@
   {#if folderScanning}<div class="folder-scanning" role="status">Reading dropped items…</div>{/if}
   {#if pendingGroupCleanup.length}<div class="group-recovery" role="alert"><span>Group cleanup could not be saved.</span><Button onclick={() => forgetRemovedPaths(pendingGroupCleanup)}>Retry group cleanup</Button></div>{/if}
   {#if pendingGroupSeparation}<div class="group-recovery" role="alert"><span>Groups need to be updated before renaming.</span><Button onclick={separateGroupsAcrossPanels}>Retry organizing groups</Button></div>{/if}
-  <QueueStatusBar total={queue.length} error={!inputStorageReady ? "Could not restore selected files; their saved data was retained." : !queueStorageReady ? "Could not restore the queue; its saved data was retained." : operationError || groupError || expansionError || dialogSessionError || sessionJournalError || foregroundError || settingsError || selectionError || widthError} />
+  {#if runError}<div class="group-recovery" role="alert"><span>{runError}</span><Button disabled={runCommandBusy} onclick={() => void refreshRun()}>Refresh queue status</Button></div>{/if}
+  <QueueStatusBar {...status} completed={counts.completed} created={counts.created} reused={counts.reused} failed={counts.failed} active={counts.active} maxActive={run?.parallel ?? 0} progress={counts.progress} {elapsed} error={!inputStorageReady ? "Could not restore selected files; their saved data was retained." : !queueStorageReady ? "Could not restore the queue; its saved data was retained." : runError || operationError || groupError || expansionError || dialogSessionError || sessionJournalError || foregroundError || settingsError || selectionError || widthError} />
 </div>
+
+<SourceReviewDialog bind:open={sourceReviewOpen} review={sourceReview} busy={sourceReviewBusy} error={sourceReviewError} onrefresh={() => void requestSourceReview()} />
+
+<AlertDialog.Root open={startConfirmOpen} onOpenChange={(open) => { if (!runCommandBusy) startConfirmOpen = open; }}>
+  <AlertDialog.Content>
+    <AlertDialog.Title>Start this batch?</AlertDialog.Title>
+    <AlertDialog.Description>Process all {startItems.length} queued items with {startParallel} parallel jobs. Each item uses its saved archive settings. Groups organize the list; they do not combine archives.</AlertDialog.Description>
+    <p>Only after every archive passes entry and SHA-256 verification, apply these original actions:</p>
+    <ul>{#each startActions as entry}<li>{entry.count} × {entry.action}</li>{/each}</ul>
+    {#if startItems.some((item) => item.settings.originalAction === "Recycle Bin")}<p class="dialog-error">{recycleWarning}</p>
+    {:else if startItems.some((item) => item.settings.originalAction !== "Keep originals")}<p>Moving originals in a cloud folder can sync changes to other devices.</p>{/if}
+    <p>If compression or verification fails, is skipped, or is cancelled, original cleanup does not begin. Once cleanup begins, completed actions remain in effect; review each original-file outcome and the log.</p>
+    {#if runError}<p class="dialog-error" role="alert">{runError}</p>{/if}
+    <div class="ui-dialog-actions"><AlertDialog.Cancel disabled={runCommandBusy}>Cancel</AlertDialog.Cancel><Button variant="primary" disabled={runCommandBusy || processing || !runReady} onclick={() => void confirmStartQueue()}>{runCommandBusy ? "Starting…" : "Confirm and start"}</Button></div>
+  </AlertDialog.Content>
+</AlertDialog.Root>
+
+<AlertDialog.Root open={cleanupConfirmOpen} onOpenChange={(open) => { if (!runCommandBusy) cleanupConfirmOpen = open; }}>
+  <AlertDialog.Content>
+    <AlertDialog.Title>Clean up verified originals?</AlertDialog.Title>
+    <AlertDialog.Description>Recheck the archives and {run?.cleanupCount ?? 0} retained originals from this completed batch before applying cleanup. Files that fail the recheck are retained.</AlertDialog.Description>
+    <p>This cleanup applies to the completed batch below, including its matching companion files:</p>
+    <ul class="cleanup-scope">{#each run?.items ?? [] as item (item.id)}<li>{item.path}</li>{/each}</ul>
+    {#if !cleanupAllowed}<p class="dialog-error" role="alert">This queue no longer matches the completed batch. Cleanup is unavailable.</p>{/if}
+    <Select options={[{ value: "recycle", label: "Recycle Bin" }, { value: "delete", label: "Permanently delete (unavailable)", disabled: true }]} bind:value={cleanupAction} label="Cleanup action" disabled={runCommandBusy} />
+    {#if cleanupAction === "recycle"}<p class="dialog-error">{recycleWarning}</p>{/if}
+    <p>Permanent deletion is unavailable.</p>
+    {#if runError}<p class="dialog-error" role="alert">{runError}</p>{/if}
+    <div class="ui-dialog-actions"><AlertDialog.Cancel disabled={runCommandBusy}>Close</AlertDialog.Cancel><Button variant="danger" disabled={runCommandBusy || !cleanupAllowed || queueLocked || cleanupAction !== "recycle"} onclick={() => void confirmCleanup()}>{runCommandBusy ? "Starting…" : "Confirm and recycle"}</Button></div>
+  </AlertDialog.Content>
+</AlertDialog.Root>
 
 <AlertDialog.Root bind:open={clearQueueOpen}>
   <AlertDialog.Content onCloseAutoFocus={(event) => {
@@ -1530,7 +1676,7 @@
 <AlertDialog.Root bind:open={internalGroupMoveOpen}>
   <AlertDialog.Content>
     <AlertDialog.Title>Move to group?</AlertDialog.Title>
-    <AlertDialog.Description>Move {internalGroupMoveTargets.length} {internalGroupMoveTargets.length === 1 ? "item" : "items"} to {internalGroupMoveDestination.kind === "group" ? groups.find((group) => group.id === internalGroupMoveDestination.groupId)?.name ?? "this group" : "this group"}?</AlertDialog.Description>
+    <AlertDialog.Description>Move {internalGroupMoveTargets.length} {internalGroupMoveTargets.length === 1 ? "item" : "items"} to {groupDestinationName(internalGroupMoveDestination)}?</AlertDialog.Description>
     <div class="ui-dialog-actions"><AlertDialog.Cancel>Cancel</AlertDialog.Cancel><Button variant="primary" onclick={() => { internalGroupMoveOpen = false; moveFilesWithinPanel(internalGroupMoveTargets, internalGroupMoveDestination); }}>Move items</Button></div>
   </AlertDialog.Content>
 </AlertDialog.Root>
@@ -1738,7 +1884,8 @@
   .queue-fixed { flex: none; display: flex; flex-direction: column; gap: 0.667rem; padding: 0.667rem; }
   .queue-fixed .log { min-height: 2rem; }
   .queue-empty { min-height: 10rem; }
-  .log { min-height: 6rem; color: var(--muted); font-family: Consolas, monospace; white-space: pre-wrap; }
+  .log { min-height: 6rem; max-height: 9rem; overflow: auto; color: var(--muted); font-family: Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .cleanup-scope { max-height: 12rem; overflow: auto; overflow-wrap: anywhere; }
   @media (max-width: 1100px) {
     .compact-nav-medium { display: flex; }
     .panels { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); min-width: 0; }

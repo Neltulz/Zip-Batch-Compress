@@ -1,6 +1,8 @@
 # JavaScript dependencies and build output
 node_modules/
 dist/
+release/
+.release-work/
 .vite/
 .svelte-kit/
 coverage/
@@ -29,3 +31,6 @@ desktop.ini
 *.log
 *.tmp
 *.temp
+
+# Disposable fixtures from the transactional cleanup probe
+/scripts/.txf-probe-fixtures-*/

@@ -16,7 +16,7 @@
   const draggable = createDraggable<FileDragData>({
     get id() { return `files-item:${path}`; },
     type: FILE_DRAG_TYPE,
-    get data() { return { kind: FILE_DRAG_TYPE, path }; },
+    get data(): FileDragData { return { kind: FILE_DRAG_TYPE, path }; },
     get disabled() { return disabled; },
   });
 </script>

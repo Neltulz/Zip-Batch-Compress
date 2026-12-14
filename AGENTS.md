@@ -13,8 +13,8 @@ These instructions apply to this repository and its subdirectories.
 ### Project Scope And Compatibility
 
 - Zip Batch Compress is a small Tauri 2 desktop project with a Svelte 5 / TypeScript frontend, Vite, and a Rust backend. Do not introduce Electron, a Node.js runtime backend, or PowerShell application infrastructure.
-- The current application displays dropped file and folder paths and persists that list. It does not read, modify, compress, or delete the dropped items. Do not add those operations unless requested.
-- Read the affected source, configuration, and relevant project documentation before editing. `README.md` and `TAURI-PROTOTYPE.md` describe the current prototype and manual launch procedure.
+- The current application persists dropped paths and a queue, creates verified 7z and zip archives, and can keep originals or move them to a subfolder. Recycle Bin and permanent deletion are unavailable and must fail closed. Do not add new filesystem operations unless requested.
+- Read the affected source, configuration, and relevant project documentation before editing. `README.md` and `TAURI-PROTOTYPE.md` describe the current application and manual launch procedure.
 - Keep work scoped. Do not begin an unsolicited application audit or rewrite, or import another project's guide system, backup formats, release milestones, or unrelated planning requirements.
 - Preserve the project's declared TypeScript strictness, Svelte 5 conventions, Tauri 2 APIs, and Rust toolchain compatibility. Do not assume Electron or a particular Chromium version is available in the Tauri webview.
 
@@ -91,11 +91,11 @@ These instructions apply to this repository and its subdirectories.
 - New staged editors must keep pending changes temporary until Apply/Save/Confirm and allow the user to leave without applying.
 - Before reusing or changing a Svelte component's call site, read at least its first 50 lines, or the whole file if shorter, and follow any local usage instructions.
 - Bound work in reactive paths and event handlers. Avoid repeated persistence writes, unnecessary updates, or expensive list derivations during drag-over events.
-- Changed UI flows must contain failures, display useful errors, and preserve safe recovery controls. Do not infer or replay a native operation's outcome after an error. For future long-running operations, provide truthful progress and explicit success, failure, or cancellation outcomes without importing an unrelated Activity/History subsystem.
+- Changed UI flows must contain failures, display useful errors, and preserve safe recovery controls. Do not infer or replay a native operation's outcome after an error. For long-running operations, provide truthful progress and explicit success, failure, or cancellation outcomes without importing an unrelated Activity/History subsystem.
 
-### Future Archive And Original-File Safety
+### Archive And Original-File Safety
 
-These rules apply if archive creation or source cleanup is explicitly requested; they do not authorize adding it to the current prototype.
+These rules apply when working on archive creation or source cleanup; they do not authorize adding new filesystem operations.
 
 - Create archives under unique temporary names, verify them before publication, and handle destination conflicts without silently overwriting existing files.
 - Before moving, recycling, or deleting an original, require archive-entry validation and SHA-256 verification of extracted content. A successful compressor exit code alone is insufficient.
